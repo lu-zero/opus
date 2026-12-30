@@ -163,7 +163,8 @@ impl ChannelState {
         }
         self.rate = internal_rate;
         self.output_rate = output_rate;
-        self.resampler.ensure_rate(internal_rate / 1000, output_rate / 1000);
+        self.resampler
+            .ensure_rate(internal_rate / 1000, output_rate / 1000);
     }
 
     pub fn reset_channel_signal(&mut self) {

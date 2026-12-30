@@ -1,11 +1,6 @@
-//! Clean-room pure-Rust Opus decoder.
-//!
-//! This crate is implemented only from the specification documents under
-//! `docs/spec/`, which describe the Opus decoder behaviour (RFC 6716,
-//! RFC 8251, RFC 7845, RFC 8486 and the experimental extensions).
-//!
-//! It must not read or depend on the reference C implementation or on the
-//! parent crate's source code.
+//! Pure-Rust Opus decoder implemented from the specifications in `docs/spec/`
+//! (RFC 6716, RFC 8251, RFC 7845, RFC 8486 and the experimental QEXT, DRED
+//! and neural PLC extensions).
 
 #![warn(missing_docs)]
 

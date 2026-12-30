@@ -213,7 +213,8 @@ impl OpusDecoder {
     pub fn reset(&mut self) {
         self.silk.reset();
         self.celt.reset();
-        self.celt.set_phase_inversion_disabled(self.phase_inversion_disabled);
+        self.celt
+            .set_phase_inversion_disabled(self.phase_inversion_disabled);
         self.mode = None;
         self.last_config = 0;
         self.last_stream_channels = self.channels;
@@ -284,8 +285,8 @@ impl OpusDecoder {
         packet: &[u8],
         samples: usize,
     ) -> Result<Option<crate::dred::DredDecoded>, crate::dred::DredError> {
-        let f = ((samples as u64 * 100 + self.sample_rate as u64 - 1)
-            / self.sample_rate as u64) as usize;
+        let f = ((samples as u64 * 100 + self.sample_rate as u64 - 1) / self.sample_rate as u64)
+            as usize;
         crate::dred::decode_packet(packet, f)
     }
 
@@ -349,12 +350,7 @@ impl OpusDecoder {
     /// Soft clipping is applied once to the whole output of a good packet and
     /// skipped for concealed and FEC output (whose soft clip memory is left
     /// unchanged). Returns the number of samples per channel written.
-    pub fn decode(
-        &mut self,
-        packet: &[u8],
-        out: &mut [i16],
-        fec: bool,
-    ) -> Result<usize, Error> {
+    pub fn decode(&mut self, packet: &[u8], out: &mut [i16], fec: bool) -> Result<usize, Error> {
         let capacity = out.len() / self.channels;
         let mut tmp = vec![0f32; capacity * self.channels];
         if packet.is_empty() {
@@ -667,7 +663,14 @@ impl OpusDecoder {
             let mut silk_out = vec![0i16; ask_out * channels];
             if self
                 .silk
-                .conceal(r, channels, stream_channels, internal_rate, ask_48k, &mut silk_out)
+                .conceal(
+                    r,
+                    channels,
+                    stream_channels,
+                    internal_rate,
+                    ask_48k,
+                    &mut silk_out,
+                )
                 .is_err()
             {
                 // If concealment fails, leave zeros (reference behaviour).
@@ -681,15 +684,9 @@ impl OpusDecoder {
         if mode != Mode::SilkOnly {
             let start_band = if mode == Mode::Hybrid { 17 } else { 0 };
             let s48 = samples * 48000 / r as usize;
-            let _ = self.celt.conceal(
-                s48,
-                start_band,
-                end_band,
-                stream_channels,
-                channels,
-                r,
-                out,
-            );
+            let _ = self
+                .celt
+                .conceal(s48, start_band, end_band, stream_channels, channels, r, out);
         }
         // Apply gain to the concealed output.
         if self.gain != 0 {
@@ -1137,11 +1134,7 @@ impl OpusDecoder {
             if old_prev.is_some() && old_prev != Some(mode) && !old_red {
                 self.celt.reset();
             }
-            let qext_ref = if l_current > 1 {
-                qext.as_deref()
-            } else {
-                None
-            };
+            let qext_ref = if l_current > 1 { qext.as_deref() } else { None };
             self.celt.decode(
                 &mut rd,
                 l_current,

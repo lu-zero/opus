@@ -1,8 +1,8 @@
-//! Neural-network layers and the reference weight-file container.
+//! Neural-network layers and the reference weight-file container
+//! (`docs/spec/nn-layers.md`).
 //!
-//! The implementation follows `docs/spec/nn-layers.md`.  In particular, the
-//! int8 matrix is kept in its blocked representation; no dense float copy of
-//! an int8 network is made while evaluating it.
+//! int8 matrices stay in their blocked representation; no dense float copy is
+//! made while evaluating them.
 
 use core::fmt;
 

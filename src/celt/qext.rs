@@ -46,8 +46,7 @@ pub fn header(
             info.x_intensity = xrd.decode_uint((info.xe + 1) as u32) as usize;
             info.x_dual = info.x_intensity != 0 && xrd.decode_bit(1) != 0;
         }
-        info.x_intra = xrd.tell() as i32 + 3 <= 8 * xrd.storage() as i32
-            && xrd.decode_bit(3) != 0;
+        info.x_intra = xrd.tell() as i32 + 3 <= 8 * xrd.storage() as i32 && xrd.decode_bit(3) != 0;
         coarse_extra(dec, xrd, lm, channels, info.xe, info.x_intra);
     }
 
@@ -56,7 +55,13 @@ pub fn header(
         let mut last = 0i32;
         for i in start..end {
             let depth = read_depth(xrd, &mut last);
-            set_depth(&mut info, i, depth, (BAND_EDGES[i + 1] - BAND_EDGES[i]) * m, channels);
+            set_depth(
+                &mut info,
+                i,
+                depth,
+                (BAND_EDGES[i + 1] - BAND_EDGES[i]) * m,
+                channels,
+            );
         }
         for k in 0..info.xe {
             let depth = read_depth(xrd, &mut last);
@@ -72,8 +77,8 @@ pub fn header(
         }
         for c in 0..channels {
             let q = xrd.bits(f as u32) as i32;
-            dec.energy[c][i] += ((q as f32 + 0.5) / (1u32 << f) as f32 - 0.5)
-                / (1u32 << allocation.fine[i]) as f32;
+            dec.energy[c][i] +=
+                ((q as f32 + 0.5) / (1u32 << f) as f32 - 0.5) / (1u32 << allocation.fine[i]) as f32;
         }
     }
     let _ = allocation;
@@ -124,7 +129,12 @@ fn coarse_extra(
     intra: bool,
 ) {
     const ALPHA: [f32; 4] = [29440.0 / 32768.0, 26112.0 / 32768.0, 21248.0 / 32768.0, 0.5];
-    const BETA: [f32; 4] = [30147.0 / 32768.0, 22282.0 / 32768.0, 12124.0 / 32768.0, 6554.0 / 32768.0];
+    const BETA: [f32; 4] = [
+        30147.0 / 32768.0,
+        22282.0 / 32768.0,
+        12124.0 / 32768.0,
+        6554.0 / 32768.0,
+    ];
     let alpha = if intra { 0.0 } else { ALPHA[lm] };
     let beta = if intra { 4915.0 / 32768.0 } else { BETA[lm] };
     let mut prev = [0.0f32; 2];
@@ -143,7 +153,11 @@ fn coarse_extra(
                     _ => 1,
                 }
             } else if left == 1 {
-                if xrd.decode_bit(1) != 0 { -1 } else { 0 }
+                if xrd.decode_bit(1) != 0 {
+                    -1
+                } else {
+                    0
+                }
             } else {
                 -1
             };

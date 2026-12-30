@@ -66,9 +66,7 @@ pub fn allocate(
     };
 
     let mut bits = total - rd.tell_frac() as i32 - 1;
-    let reserve_anti = transient
-        && lm >= 2
-        && bits >= 8 * (lm as i32 + 2);
+    let reserve_anti = transient && lm >= 2 && bits >= 8 * (lm as i32 + 2);
     if reserve_anti {
         bits -= 8;
     }
@@ -94,9 +92,9 @@ pub fn allocate(
     let mut tilt = [0i32; 21];
     for i in start..end {
         thresh[i] = (8 * c).max((24 * ns[i]) >> 4);
-        tilt[i] = (c * ws[i] * (trim - 5 - lm as i32) * (end as i32 - i as i32 - 1)
-            * (1i32 << (lm + 3)))
-            >> 6;
+        tilt[i] =
+            (c * ws[i] * (trim - 5 - lm as i32) * (end as i32 - i as i32 - 1) * (1i32 << (lm + 3)))
+                >> 6;
         if ns[i] == 1 {
             tilt[i] -= 8 * c;
         }

@@ -2,8 +2,8 @@
 
 use super::arith::{lim16, mul16, rnd, rnd64};
 use super::tables::{
-    RESAMPLER_UP, RSD_12_8_FIR, RSD_12_8_RECURSIVE,
-    RSD_16_12_FIR, RSD_16_12_RECURSIVE, RSD_16_8_FIR, RSD_16_8_RECURSIVE,
+    RESAMPLER_UP, RSD_12_8_FIR, RSD_12_8_RECURSIVE, RSD_16_12_FIR, RSD_16_12_RECURSIVE,
+    RSD_16_8_FIR, RSD_16_8_RECURSIVE,
 };
 
 #[derive(Clone, Debug)]
@@ -47,7 +47,9 @@ impl Resampler {
         self.delay = delay(fs, fo);
         self.delay_line = vec![0; self.delay];
         self.h_hist = if fo > fs { vec![0; 8] } else { Vec::new() };
-        let e = downsampler_shape(fs, fo).map(|shape| shape.width()).unwrap_or(0);
+        let e = downsampler_shape(fs, fo)
+            .map(|shape| shape.width())
+            .unwrap_or(0);
         self.y_hist = if fo < fs { vec![0; 2 * e] } else { Vec::new() };
         self.up_state = [[0; 3]; 2];
         self.down_state = [0; 2];
@@ -85,7 +87,8 @@ impl Resampler {
                     let a = h_index(&self.h_hist, base, j as isize - 8 + k as isize);
                     let b = h_index(&self.h_hist, base, j as isize - 1 - k as isize);
                     v += self.h_hist[a] as i64 * super::tables::RESAMPLER_FRACTION[f][k] as i64;
-                    v += self.h_hist[b] as i64 * super::tables::RESAMPLER_FRACTION[11 - f][k] as i64;
+                    v +=
+                        self.h_hist[b] as i64 * super::tables::RESAMPLER_FRACTION[11 - f][k] as i64;
                 }
                 out.push(lim16(rnd64(v, 15) as i32));
             }
@@ -151,8 +154,7 @@ impl Resampler {
             for j in 0..3 {
                 let old_y = y;
                 let u = y.wrapping_sub(up_state[g][j]);
-                let xx = mul16(u, RESAMPLER_UP[g][j])
-                    .wrapping_add(if j == 2 { u } else { 0 });
+                let xx = mul16(u, RESAMPLER_UP[g][j]).wrapping_add(if j == 2 { u } else { 0 });
                 y = up_state[g][j].wrapping_add(xx);
                 up_state[g][j] = old_y.wrapping_add(xx);
             }

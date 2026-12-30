@@ -29,7 +29,9 @@ fn end_band(config: u8) -> usize {
 fn enumerate_pvq(n: usize, k: usize) -> Vec<Vec<i32>> {
     fn rec(n: usize, k: usize, prefix: &mut Vec<i32>, out: &mut Vec<Vec<i32>>) {
         if n == 0 {
-            if k == 0 { out.push(prefix.clone()); }
+            if k == 0 {
+                out.push(prefix.clone());
+            }
             return;
         }
         for negative in [false, true] {
@@ -53,17 +55,31 @@ fn pvq_worked_cases_and_integer_helpers() {
     assert_eq!(pvq::vector_count(4, 3), 88);
     assert_eq!(pvq::vector_count(8, 4), 2816);
     let expected = [
-        [2, 0], [1, 1], [1, -1], [0, 2],
-        [0, -2], [-2, 0], [-1, 1], [-1, -1],
+        [2, 0],
+        [1, 1],
+        [1, -1],
+        [0, 2],
+        [0, -2],
+        [-2, 0],
+        [-1, 1],
+        [-1, -1],
     ];
     for (index, want) in expected.iter().enumerate() {
-        assert_eq!(pvq::unrank_vector(index as u128, 2, 2), *want, "index {index}");
+        assert_eq!(
+            pvq::unrank_vector(index as u128, 2, 2),
+            *want,
+            "index {index}"
+        );
     }
     for (n, k) in [(3usize, 2usize), (4, 3), (3, 3)] {
         let all = enumerate_pvq(n, k);
         assert_eq!(all.len(), pvq::vector_count(n, k) as usize);
         for (index, want) in all.iter().enumerate() {
-            assert_eq!(&pvq::unrank_vector(index as u128, n, k), want, "N={n} K={k} index={index}");
+            assert_eq!(
+                &pvq::unrank_vector(index as u128, n, k),
+                want,
+                "N={n} K={k} index={index}"
+            );
         }
     }
     assert_eq!(pvq::integer_cosine(8192), 23171);
@@ -81,14 +97,18 @@ fn laplace_frequencies(f0: u32, decay: u32) -> Vec<u32> {
     let mut k = 1u32;
     while left > 0 {
         for _ in 0..2 {
-            if left == 0 { break; }
+            if left == 0 {
+                break;
+            }
             let f = (w + 1).min(left);
             frequencies.push(f);
             left -= f;
         }
         w = ((2 * w as u64 * decay as u64) >> 15) as u32;
         k += 1;
-        if k > 100000 { break; }
+        if k > 100000 {
+            break;
+        }
     }
     frequencies
 }
@@ -100,19 +120,26 @@ fn laplace_matches_explicit_frequency_intervals() {
         for intra in 0..2 {
             for band in 0..21 {
                 let f0 = av_opus::celt::tables::ENERGY_MODEL[lm][intra][2 * band] as u32 * 128;
-                let decay = av_opus::celt::tables::ENERGY_MODEL[lm][intra][2 * band + 1] as u32 * 64;
+                let decay =
+                    av_opus::celt::tables::ENERGY_MODEL[lm][intra][2 * band + 1] as u32 * 64;
                 let frequencies = laplace_frequencies(f0, decay);
-        assert_eq!(frequencies.iter().sum::<u32>(), 32768);
-        let mut a = RangeDecoder::new(&data);
-        let mut b = RangeDecoder::new(&data);
-        for _ in 0..20 {
-            let x = a.decode_laplace(f0, decay);
-            let y = b.decode_symbol(&frequencies) as i32;
-            let signed = if y == 0 { 0 } else if y % 2 == 1 { -((y as i32 + 1) / 2) } else { y / 2 };
-            assert_eq!(x, signed, "f0={f0} decay={decay}");
-            assert_eq!(a.final_range(), b.final_range());
-            assert_eq!(a.value(), b.value());
-        }
+                assert_eq!(frequencies.iter().sum::<u32>(), 32768);
+                let mut a = RangeDecoder::new(&data);
+                let mut b = RangeDecoder::new(&data);
+                for _ in 0..20 {
+                    let x = a.decode_laplace(f0, decay);
+                    let y = b.decode_symbol(&frequencies) as i32;
+                    let signed = if y == 0 {
+                        0
+                    } else if y % 2 == 1 {
+                        -((y as i32 + 1) / 2)
+                    } else {
+                        y / 2
+                    };
+                    assert_eq!(x, signed, "f0={f0} decay={decay}");
+                    assert_eq!(a.final_range(), b.final_range());
+                    assert_eq!(a.value(), b.value());
+                }
             }
         }
     }
@@ -154,7 +181,11 @@ fn large_uniform_symbols_match_general_decoder() {
             let h = b.decode_symbol(&vec![1; high as usize]);
             let low = b.bits(r);
             let value = (h << r) | low;
-            if value > m { m } else { value }
+            if value > m {
+                m
+            } else {
+                value
+            }
         };
         assert_eq!(got, want, "ft={ft}");
         assert_eq!(a.final_range(), b.final_range(), "ft={ft}");
@@ -168,9 +199,7 @@ fn check_celt_vector(vector: &str) {
     let expected: Vec<u32> = text
         .lines()
         .filter(|line| line.starts_with("pkt "))
-        .map(|line| {
-            u32::from_str_radix(&line.split("range ").nth(1).unwrap()[..8], 16).unwrap()
-        })
+        .map(|line| u32::from_str_radix(&line.split("range ").nth(1).unwrap()[..8], 16).unwrap())
         .collect();
     assert_eq!(packets.len(), expected.len());
     let mut decoder = CeltDecoder::new();
@@ -201,8 +230,15 @@ fn check_celt_vector(vector: &str) {
                 .unwrap_or_else(|e| panic!("decode error vector {vector} packet {packet_index} frame {frame_index}: {e}"));
             last_range = rd.final_range();
         }
-        assert_eq!(last_range, expected[packet_index], "vector {vector} packet {packet_index}");
-        assert_eq!(decoder.final_range(), expected[packet_index], "stored range vector {vector} packet {packet_index}");
+        assert_eq!(
+            last_range, expected[packet_index],
+            "vector {vector} packet {packet_index}"
+        );
+        assert_eq!(
+            decoder.final_range(),
+            expected[packet_index],
+            "stored range vector {vector} packet {packet_index}"
+        );
     }
 }
 
@@ -244,13 +280,27 @@ fn qext_short_pcm() {
         let mut rd = RangeDecoder::new(frame);
         let mut out = vec![0.0; 120];
         decoder
-            .decode(&mut rd, frame.len(), 120, 0, 21, 1, 1, 48000, &mut out, payload.as_deref())
+            .decode(
+                &mut rd,
+                frame.len(),
+                120,
+                0,
+                21,
+                1,
+                1,
+                48000,
+                &mut out,
+                payload.as_deref(),
+            )
             .unwrap_or_else(|e| panic!("QEXT decode packet {index}: {e}"));
         av_opus::softclip::soft_clip(&mut out, 1, 120, &mut clip_memory);
         for (sample, (&got, &want)) in out.iter().zip(&references[index]).enumerate() {
             let got = av_opus::softclip::float_to_i16(got) as i32;
             let want = want as i32;
-            assert!((got - want).abs() <= 1, "QEXT packet {index} sample {sample}: got {got}, want {want}");
+            assert!(
+                (got - want).abs() <= 1,
+                "QEXT packet {index} sample {sample}: got {got}, want {want}"
+            );
         }
     }
 }
@@ -272,16 +322,31 @@ fn plc_reset_and_post_frame_concealment() {
     let mut rd = RangeDecoder::new(frame);
     let mut out = vec![0.0; 960 * 2];
     decoder
-        .decode(&mut rd, frame.len(), 960, 0, 21, 1, 2, 48000, &mut out, None)
+        .decode(
+            &mut rd,
+            frame.len(),
+            960,
+            0,
+            21,
+            1,
+            2,
+            48000,
+            &mut out,
+            None,
+        )
         .unwrap();
 
     let mut concealed = vec![0.0; 120 * 2];
-    let added = decoder.conceal(120, 0, 21, 1, 2, 48000, &mut concealed).unwrap();
+    let added = decoder
+        .conceal(120, 0, 21, 1, 2, 48000, &mut concealed)
+        .unwrap();
     assert_eq!(added, 120);
     assert!(concealed.iter().all(|v| v.is_finite()));
 
     let mut long_loss = vec![0.0; 4800 * 2];
-    let added = decoder.conceal(4800, 0, 21, 1, 2, 48000, &mut long_loss).unwrap();
+    let added = decoder
+        .conceal(4800, 0, 21, 1, 2, 48000, &mut long_loss)
+        .unwrap();
     assert_eq!(added, 4800);
     assert!(long_loss.iter().all(|v| v.is_finite()));
 }
@@ -296,7 +361,18 @@ fn qext_one_byte_payload_is_accepted() {
     let mut decoder = CeltDecoder::new();
     let mut out = vec![0.0; 120];
     let added = decoder
-        .decode(&mut rd, frame.len(), 120, 0, 21, 1, 1, 48000, &mut out, Some(&[0x55]))
+        .decode(
+            &mut rd,
+            frame.len(),
+            120,
+            0,
+            21,
+            1,
+            1,
+            48000,
+            &mut out,
+            Some(&[0x55]),
+        )
         .unwrap();
     assert_eq!(added, 120);
 }

@@ -116,7 +116,10 @@ impl FrameParams {
             if conditional && channel.last_coded_signal.voiced() {
                 let delta = rd.decode_symbol(&LAG_DELTA_PDF) as i32;
                 if delta != 0 {
-                    lag_index = channel.last_coded_lag_index.wrapping_add(delta).wrapping_sub(9);
+                    lag_index = channel
+                        .last_coded_lag_index
+                        .wrapping_add(delta)
+                        .wrapping_sub(9);
                 } else {
                     lag_index = read_lag(rd, fs_khz);
                 }
@@ -177,7 +180,9 @@ impl FrameParams {
         let lag = if voiced {
             let mut lag = [0usize; 4];
             for s in 0..subframes {
-                let value = (2 * fs_khz as i32).wrapping_add(lag_index).wrapping_add(contour[s]);
+                let value = (2 * fs_khz as i32)
+                    .wrapping_add(lag_index)
+                    .wrapping_add(contour[s]);
                 lag[s] = (value.clamp(2 * fs_khz as i32, 18 * fs_khz as i32)) as usize;
             }
             lag
@@ -223,11 +228,7 @@ fn read_lag(rd: &mut RangeDecoder, fs_khz: u32) -> i32 {
     high * (fs_khz as i32 / 2) + low as i32
 }
 
-fn read_contour(
-    rd: &mut RangeDecoder,
-    fs_khz: u32,
-    subframes: usize,
-) -> &'static [i32] {
+fn read_contour(rd: &mut RangeDecoder, fs_khz: u32, subframes: usize) -> &'static [i32] {
     match (fs_khz, subframes) {
         (8, 2) => {
             let i = rd.decode_symbol(&CONTOUR_NB_10_PDF) as usize;
@@ -248,12 +249,7 @@ fn read_contour(
     }
 }
 
-fn read_excitation(
-    rd: &mut RangeDecoder,
-    t: u32,
-    n: usize,
-    signal_type: SignalType,
-) -> Vec<i32> {
+fn read_excitation(rd: &mut RangeDecoder, t: u32, n: usize, signal_type: SignalType) -> Vec<i32> {
     read_excitation_indexed(rd, t, n, signal_type)
 }
 
@@ -267,7 +263,8 @@ fn read_excitation_indexed(
 ) -> Vec<i32> {
     let blocks = (n + 15) / 16;
     let total = blocks * 16;
-    let rate_level = rd.decode_symbol(&RATE_LEVEL_PDF[if signal_type.voiced() { 1 } else { 0 }]) as usize;
+    let rate_level =
+        rd.decode_symbol(&RATE_LEVEL_PDF[if signal_type.voiced() { 1 } else { 0 }]) as usize;
     let mut counts = vec![0usize; blocks];
     let mut extra = vec![0u32; blocks];
     for b in 0..blocks {

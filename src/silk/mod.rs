@@ -3,7 +3,6 @@
 //! The implementation follows the integer behaviour in the specification;
 //! the Opus layer owns packet framing and output-format conversion.
 
-pub mod tables;
 mod arith;
 mod filters;
 mod params;
@@ -12,6 +11,7 @@ mod resample;
 mod split;
 mod state;
 mod synthesis;
+pub mod tables;
 
 use crate::error::Error;
 use crate::range::RangeDecoder;
@@ -93,7 +93,14 @@ impl SilkDecoder {
         let old_internal = self.mid.rate;
         self.begin_call(output_rate, channels, stream_channels, internal_rate);
         let header = read_header(rd, silk_frames, subframes, stream_channels);
-        read_redundant(rd, &mut self.mid, &mut self.side, &header, fs_khz, stream_channels);
+        read_redundant(
+            rd,
+            &mut self.mid,
+            &mut self.side,
+            &header,
+            fs_khz,
+            stream_channels,
+        );
 
         let mono_after_stereo = channels == 2
             && stream_channels == 1
@@ -214,7 +221,11 @@ impl SilkDecoder {
             let previous_mid_only = self.last_mid_only;
             let (weights, mid_only) = if stream_channels == 2 && header.mid_lbrr[i] {
                 let w = read_stereo_weights(rd);
-                let mo = if !header.side_lbrr[i] { read_mid_only(rd) } else { false };
+                let mo = if !header.side_lbrr[i] {
+                    read_mid_only(rd)
+                } else {
+                    false
+                };
                 (w, mo)
             } else if stream_channels == 2 {
                 (self.last_weights, false)
@@ -239,7 +250,13 @@ impl SilkDecoder {
                 finish_good_channel(&mut self.mid, &r);
                 Some(r)
             } else {
-                let samples = plc::conceal(&mut self.mid, fs_khz, frame_n(fs_khz, subframes), subframes, fs_khz == 16);
+                let samples = plc::conceal(
+                    &mut self.mid,
+                    fs_khz,
+                    frame_n(fs_khz, subframes),
+                    subframes,
+                    fs_khz == 16,
+                );
                 self.mid.first = false;
                 Some(SynthesisResult {
                     samples,
@@ -272,7 +289,13 @@ impl SilkDecoder {
                 } else if previous_mid_only {
                     None
                 } else {
-                    let samples = plc::conceal(&mut self.side, fs_khz, frame_n(fs_khz, subframes), subframes, fs_khz == 16);
+                    let samples = plc::conceal(
+                        &mut self.side,
+                        fs_khz,
+                        frame_n(fs_khz, subframes),
+                        subframes,
+                        fs_khz == 16,
+                    );
                     self.side.first = false;
                     Some(SynthesisResult {
                         samples,
@@ -481,7 +504,11 @@ fn validate_args(
         return Err(Error::BufferTooSmall);
     }
     let subframes = if frame_size_48k == 480 { 2 } else { 4 };
-    let silk_frames = if frame_size_48k == 480 { 1 } else { frame_size_48k / 960 };
+    let silk_frames = if frame_size_48k == 480 {
+        1
+    } else {
+        frame_size_48k / 960
+    };
     Ok((internal_rate / 1000, subframes, silk_frames, expected))
 }
 
@@ -586,10 +613,14 @@ fn read_stereo_weights(rd: &mut RangeDecoder) -> [i32; 2] {
     let b1 = rd.decode_symbol(&UNIFORM_5_PDF) as usize;
     let i0 = a0 + 3 * (n / 5);
     let i1 = a1 + 3 * (n % 5);
-    let v0 = STEREO_WEIGHT[i0]
-        .wrapping_add(mul16_for_silk(STEREO_WEIGHT[i0 + 1] - STEREO_WEIGHT[i0], 6554).wrapping_mul(2 * b0 as i32 + 1));
-    let v1 = STEREO_WEIGHT[i1]
-        .wrapping_add(mul16_for_silk(STEREO_WEIGHT[i1 + 1] - STEREO_WEIGHT[i1], 6554).wrapping_mul(2 * b1 as i32 + 1));
+    let v0 = STEREO_WEIGHT[i0].wrapping_add(
+        mul16_for_silk(STEREO_WEIGHT[i0 + 1] - STEREO_WEIGHT[i0], 6554)
+            .wrapping_mul(2 * b0 as i32 + 1),
+    );
+    let v1 = STEREO_WEIGHT[i1].wrapping_add(
+        mul16_for_silk(STEREO_WEIGHT[i1 + 1] - STEREO_WEIGHT[i1], 6554)
+            .wrapping_mul(2 * b1 as i32 + 1),
+    );
     [v0.wrapping_sub(v1), v1]
 }
 
@@ -602,7 +633,13 @@ fn mul16_for_silk(a: i32, b: i32) -> i32 {
     arith::mul16(a, b)
 }
 
-fn write_interleaved(out: &mut [i16], pos: &mut usize, left: &[i32], right: &[i32], channels: usize) {
+fn write_interleaved(
+    out: &mut [i16],
+    pos: &mut usize,
+    left: &[i32],
+    right: &[i32],
+    channels: usize,
+) {
     for i in 0..left.len() {
         out[*pos * channels] = left[i] as i16;
         if channels == 2 {

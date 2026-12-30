@@ -136,9 +136,7 @@ pub fn parse_packet(data: &[u8], self_delimited: bool) -> Result<PacketInfo, Err
                 pos += 1;
                 padding_length_bytes += 1;
                 if b == 255 {
-                    padding_size = padding_size
-                        .checked_add(254)
-                        .ok_or(Error::InvalidPacket)?;
+                    padding_size = padding_size.checked_add(254).ok_or(Error::InvalidPacket)?;
                     // Keep reading: another byte follows.
                     if padding_size > n {
                         return Err(Error::InvalidPacket);

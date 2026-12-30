@@ -463,7 +463,11 @@ impl<'a> RangeDecoder<'a> {
         } else {
             k = h + 1 + (fs - 3 * (h + 1));
         }
-        let fl = if k <= h { 3 * k } else { 3 * (h + 1) + (k - h - 1) };
+        let fl = if k <= h {
+            3 * k
+        } else {
+            3 * (h + 1) + (k - h - 1)
+        };
         let freq = if k <= h { 3 } else { 1 };
         let fh = fl + freq;
 
@@ -491,9 +495,8 @@ impl<'a> RangeDecoder<'a> {
         let mut table = [0u32; 8];
         table[0] = 7.max(decay as u32);
         for i in 1..7 {
-            table[i] = (7 - i as i32)
-                .max(((table[i - 1] as i64 * decay as i64) >> 15) as i32)
-                as u32;
+            table[i] =
+                (7 - i as i32).max(((table[i - 1] as i64 * decay as i64) >> 15) as i32) as u32;
         }
         table[7] = 0;
         let mut mag: i64 = 1;

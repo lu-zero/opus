@@ -59,14 +59,38 @@ fn parse_ref(path: &str) -> (Vec<RefLine>, usize) {
             let mut i = 2;
             while i < p.len() {
                 match p[i] {
-                    "size" => { r.size = p[i + 1].parse().unwrap(); i += 2; }
-                    "frames" => { r.frames = p[i + 1].parse().unwrap(); i += 2; }
-                    "spf" => { r.spf = p[i + 1].parse().unwrap(); i += 2; }
-                    "bw" => { r.bw = p[i + 1].parse().unwrap(); i += 2; }
-                    "ch" => { r.ch = p[i + 1].parse().unwrap(); i += 2; }
-                    "samples" => { r.samples = p[i + 1].parse().unwrap(); i += 2; }
-                    "range" => { r.range = u32::from_str_radix(p[i + 1], 16).unwrap(); i += 2; }
-                    "hash" => { r.hash = u64::from_str_radix(p[i + 1], 16).unwrap(); i += 2; }
+                    "size" => {
+                        r.size = p[i + 1].parse().unwrap();
+                        i += 2;
+                    }
+                    "frames" => {
+                        r.frames = p[i + 1].parse().unwrap();
+                        i += 2;
+                    }
+                    "spf" => {
+                        r.spf = p[i + 1].parse().unwrap();
+                        i += 2;
+                    }
+                    "bw" => {
+                        r.bw = p[i + 1].parse().unwrap();
+                        i += 2;
+                    }
+                    "ch" => {
+                        r.ch = p[i + 1].parse().unwrap();
+                        i += 2;
+                    }
+                    "samples" => {
+                        r.samples = p[i + 1].parse().unwrap();
+                        i += 2;
+                    }
+                    "range" => {
+                        r.range = u32::from_str_radix(p[i + 1], 16).unwrap();
+                        i += 2;
+                    }
+                    "hash" => {
+                        r.hash = u64::from_str_radix(p[i + 1], 16).unwrap();
+                        i += 2;
+                    }
                     other => panic!("unexpected {other}"),
                 }
             }
@@ -243,10 +267,16 @@ fn loss_fec_gain_stream() {
         // SILK-only and plain SILK outputs are bit-exact; CELT normal decode
         // is within 1; CELT concealment/transition output is within a few
         // LSBs (floating point LPC sensitivity).
-        if matches!(rec_idx, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 23) {
+        if matches!(
+            rec_idx,
+            0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 23
+        ) {
             assert_eq!(rec_max_diff, 0, "rec {rec_idx} should be bit-exact");
         } else if matches!(rec_idx, 9 | 10 | 17 | 21) {
-            assert!(rec_max_diff <= 1, "rec {rec_idx} CELT decode diff {rec_max_diff}");
+            assert!(
+                rec_max_diff <= 1,
+                "rec {rec_idx} CELT decode diff {rec_max_diff}"
+            );
         }
         rec_idx += 1;
     }
@@ -269,7 +299,10 @@ fn public_api_error_handling() {
     // Buffer too small.
     let packets = read_packets("tests/data/packets/tv01.bin");
     let mut small = vec![0i16; 2];
-    assert_eq!(dec.decode(&packets[0], &mut small, false), Err(Error::BufferTooSmall));
+    assert_eq!(
+        dec.decode(&packets[0], &mut small, false),
+        Err(Error::BufferTooSmall)
+    );
     // Invalid packet leaves state unchanged (code 2 with a missing length
     // field).
     let bad = [0x0au8];
@@ -292,8 +325,7 @@ fn output_rates_channels_and_formats() {
                     for i in 0..count {
                         let pkt = &packets[i];
                         let parsed = parse_packet(pkt, false).unwrap();
-                        let expected_frames =
-                            parsed.total_samples_48k() * rate as usize / 48000;
+                        let expected_frames = parsed.total_samples_48k() * rate as usize / 48000;
                         if format == 0 {
                             let mut out = vec![0f32; max_frames * ch];
                             let n = dec.decode_float(pkt, &mut out, false).unwrap();
@@ -352,7 +384,6 @@ fn silk_vectors_through_opus_decoder_exact() {
         assert_eq!(sum, total);
     }
 }
-
 
 #[test]
 fn qext_short_through_opus_decoder() {

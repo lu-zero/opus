@@ -524,7 +524,8 @@ impl MultistreamDecoder {
                     let mut acc = 0f32;
                     for k in 0..k_total {
                         let d = self.matrix[k * c_out + r] as f32 / 32768.0;
-                        let s = stream_bufs[src_stream[k]][t * (if src_stream[k] < self.coupled { 2 } else { 1 }) + src_ch[k]];
+                        let s = stream_bufs[src_stream[k]]
+                            [t * (if src_stream[k] < self.coupled { 2 } else { 1 }) + src_ch[k]];
                         acc += d * s;
                     }
                     out[t * c_out + r] = acc;
@@ -552,12 +553,7 @@ impl MultistreamDecoder {
     }
 
     /// Decode a multistream packet to 16-bit output.
-    pub fn decode(
-        &mut self,
-        packet: &[u8],
-        out: &mut [i16],
-        fec: bool,
-    ) -> Result<usize, Error> {
+    pub fn decode(&mut self, packet: &[u8], out: &mut [i16], fec: bool) -> Result<usize, Error> {
         let capacity = out.len() / self.channels;
         if capacity == 0 {
             return Err(Error::BadArg);
@@ -587,7 +583,11 @@ impl MultistreamDecoder {
         if frames > capacity.min(self.max_frames_120ms()) {
             return Err(Error::BufferTooSmall);
         }
-        let target_frames = if fec { capacity.min(self.max_frames_120ms()) } else { frames };
+        let target_frames = if fec {
+            capacity.min(self.max_frames_120ms())
+        } else {
+            frames
+        };
         let mut stream_bufs: Vec<Vec<i16>> = Vec::with_capacity(self.streams);
         let mut range_xor = 0u32;
         for i in 0..self.streams {
@@ -625,7 +625,9 @@ impl MultistreamDecoder {
                     let mut sum: i32 = 0;
                     for k in 0..k_total {
                         let d = self.matrix[k * c_out + r] as i32;
-                        let s = stream_bufs[src_stream[k]][t * (if src_stream[k] < self.coupled { 2 } else { 1 }) + src_ch[k]] as i32;
+                        let s = stream_bufs[src_stream[k]]
+                            [t * (if src_stream[k] < self.coupled { 2 } else { 1 }) + src_ch[k]]
+                            as i32;
                         let term = (d * s + 16384) >> 15;
                         sum = sum.wrapping_add(term);
                     }

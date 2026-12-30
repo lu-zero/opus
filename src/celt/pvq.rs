@@ -195,13 +195,7 @@ pub fn unrank_vector(mut index: u128, n: usize, k: usize) -> Vec<i32> {
     y
 }
 
-pub fn normalize_and_spread(
-    y: &[i32],
-    gain: f32,
-    blocks: usize,
-    spread: usize,
-    out: &mut [f32],
-) {
+pub fn normalize_and_spread(y: &[i32], gain: f32, blocks: usize, spread: usize, out: &mut [f32]) {
     let k = y.iter().map(|&v| v.unsigned_abs() as usize).sum();
     normalize_and_spread_with_k(y, gain, blocks, spread, k, out);
 }
@@ -298,7 +292,11 @@ pub fn collapse_mask(y: &[i32], blocks: usize) -> u32 {
     let mut mask = 0u32;
     for block in 0..b {
         let start = block * run_len;
-        let end = if block + 1 == b { y.len() } else { start + run_len };
+        let end = if block + 1 == b {
+            y.len()
+        } else {
+            start + run_len
+        };
         if y[start..end].iter().any(|&v| v != 0) {
             mask |= 1 << block;
         }

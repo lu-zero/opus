@@ -1,7 +1,9 @@
 use av_opus::softclip::soft_clip;
 
 fn floats(line: &str) -> Vec<f32> {
-    line.split_whitespace().map(|s| s.parse::<f32>().unwrap()).collect()
+    line.split_whitespace()
+        .map(|s| s.parse::<f32>().unwrap())
+        .collect()
 }
 
 #[test]
@@ -50,8 +52,18 @@ fn softclip_reference_corpus() {
 fn softclip_spec_examples() {
     // soft-clip.md section 4 table.
     let cases: &[(&[f32], f32, &[f32], f32)] = &[
-        (&[0.5, 1.5, 0.5, -0.5], 0.0, &[0.444444, 1.0, 0.444444, -0.5], 0.0),
-        (&[0.5, 1.0, 1.5, -0.5], 0.0, &[0.472222, 0.777778, 1.0, -0.5], 0.0),
+        (
+            &[0.5, 1.5, 0.5, -0.5],
+            0.0,
+            &[0.444444, 1.0, 0.444444, -0.5],
+            0.0,
+        ),
+        (
+            &[0.5, 1.0, 1.5, -0.5],
+            0.0,
+            &[0.472222, 0.777778, 1.0, -0.5],
+            0.0,
+        ),
         (&[-0.5, -2.0], 0.0, &[-0.4375, -1.0], 0.25),
         (&[-0.5, 0.5], 0.25, &[-0.4375, 0.5], 0.0),
     ];
@@ -63,7 +75,12 @@ fn softclip_spec_examples() {
         for (got, want) in x.iter().zip(expected.iter()) {
             assert!((got - want).abs() < 2e-6, "got {got} want {want}");
         }
-        assert!((mem[0] - a_after).abs() < 2e-6, "mem {} want {}", mem[0], a_after);
+        assert!(
+            (mem[0] - a_after).abs() < 2e-6,
+            "mem {} want {}",
+            mem[0],
+            a_after
+        );
     }
 }
 

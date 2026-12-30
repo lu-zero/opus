@@ -9,20 +9,24 @@ pub const MAX_LSF: usize = 16;
 pub fn order(wide: bool, k: usize) -> usize {
     const NARROW: [usize; 10] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7];
     const WIDE: [usize; 16] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1];
-    if wide { WIDE[k] } else { NARROW[k] }
+    if wide {
+        WIDE[k]
+    } else {
+        NARROW[k]
+    }
 }
 
 #[inline]
 pub fn order_len(wide: bool) -> usize {
-    if wide { 16 } else { 10 }
+    if wide {
+        16
+    } else {
+        10
+    }
 }
 
 /// Update the gain index and return the Q16 gain for each subframe.
-pub fn decode_gains(
-    previous: i32,
-    coded: &[i32],
-    conditional_first: bool,
-) -> (i32, [i32; 4]) {
+pub fn decode_gains(previous: i32, coded: &[i32], conditional_first: bool) -> (i32, [i32; 4]) {
     let mut g = previous;
     let mut gains = [65536; 4];
     for (s, &x) in coded.iter().enumerate() {
@@ -71,8 +75,16 @@ pub fn lsf_vector(wide: bool, index: usize, residuals: &[i32]) -> [i32; MAX_LSF]
     let mut weights = [0i32; MAX_LSF];
     for k in 0..d {
         let ck = codebook(wide, index, k);
-        let cm1 = if k == 0 { 0 } else { codebook(wide, index, k - 1) };
-        let cp1 = if k == d - 1 { 256 } else { codebook(wide, index, k + 1) };
+        let cm1 = if k == 0 {
+            0
+        } else {
+            codebook(wide, index, k - 1)
+        };
+        let cp1 = if k == d - 1 {
+            256
+        } else {
+            codebook(wide, index, k + 1)
+        };
         let z = ((1024 / (ck - cm1)) + (1024 / (cp1 - ck))) << 16;
         let b = bits(z as u32);
         let f = if b >= 8 { (z >> (b - 8)) & 127 } else { 0 };
@@ -91,22 +103,38 @@ pub fn lsf_vector(wide: bool, index: usize, residuals: &[i32]) -> [i32; MAX_LSF]
 
 #[inline]
 fn codebook(wide: bool, index: usize, k: usize) -> i32 {
-    if wide { LSFWIDE_VECTORS[index][k] } else { LSFNARROW_VECTORS[index][k] }
+    if wide {
+        LSFWIDE_VECTORS[index][k]
+    } else {
+        LSFNARROW_VECTORS[index][k]
+    }
 }
 
 #[inline]
 fn predictor_select(wide: bool, index: usize, k: usize) -> usize {
-    if wide { LSFWIDE_PREDICTOR_SELECT[index][k] } else { LSFNARROW_PREDICTOR_SELECT[index][k] }
+    if wide {
+        LSFWIDE_PREDICTOR_SELECT[index][k]
+    } else {
+        LSFNARROW_PREDICTOR_SELECT[index][k]
+    }
 }
 
 #[inline]
 fn predictor(wide: bool, row: usize, k: usize) -> i32 {
-    if wide { LSFWIDE_PREDICTOR[row][k] } else { LSFNARROW_PREDICTOR[row][k] }
+    if wide {
+        LSFWIDE_PREDICTOR[row][k]
+    } else {
+        LSFNARROW_PREDICTOR[row][k]
+    }
 }
 
 fn stabilise(l: &mut [i32; MAX_LSF], wide: bool) {
     let d = order_len(wide);
-    let distance: &[i32] = if wide { &LSFWIDE_MIN_DISTANCE } else { &LSFNARROW_MIN_DISTANCE };
+    let distance: &[i32] = if wide {
+        &LSFWIDE_MIN_DISTANCE
+    } else {
+        &LSFNARROW_MIN_DISTANCE
+    };
     for _ in 0..20 {
         let mut z = [0i32; MAX_LSF + 1];
         z[0] = l[0] - distance[0];
@@ -298,8 +326,10 @@ pub fn gain_ok(a16: &[i32], wide: bool) -> i32 {
             let yn = lim32(y - xr) as i64;
             let an = rnd64(xn * z as i64, q);
             let ao = rnd64(yn * z as i64, q);
-            if an < i32::MIN as i64 || an > i32::MAX as i64
-                || ao < i32::MIN as i64 || ao > i32::MAX as i64
+            if an < i32::MIN as i64
+                || an > i32::MAX as i64
+                || ao < i32::MIN as i64
+                || ao > i32::MAX as i64
             {
                 return 0;
             }

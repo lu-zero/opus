@@ -1,6 +1,4 @@
-use av_opus::{
-    parse_extensions, parse_packet, Error, Extension, RangeDecoder,
-};
+use av_opus::{parse_extensions, parse_packet, Error, Extension, RangeDecoder};
 
 fn hex_decode(s: &str) -> Vec<u8> {
     if s.is_empty() {
@@ -30,25 +28,52 @@ fn packet_reference_corpus() {
         let bytes = hex_decode(parts[1]);
         let result = parse_packet(&bytes, self_delimited);
         if parts[2] == "err" {
-            assert!(result.is_err(), "expected error at line {}: {}", lineno + 1, line);
+            assert!(
+                result.is_err(),
+                "expected error at line {}: {}",
+                lineno + 1,
+                line
+            );
             assert_eq!(result.unwrap_err(), Error::InvalidPacket);
         } else {
             assert_eq!(parts[2], "ok");
-            let info = result.unwrap_or_else(|e| panic!("unexpected err {:?} at line {}: {}", e, lineno + 1, line));
+            let info = result.unwrap_or_else(|e| {
+                panic!("unexpected err {:?} at line {}: {}", e, lineno + 1, line)
+            });
             let toc: u8 = parts[3].parse().unwrap();
             let payload_offset: usize = parts[4].parse().unwrap();
             let frame_count: usize = parts[5].parse().unwrap();
             assert_eq!(info.toc, toc, "toc line {}", lineno + 1);
-            assert_eq!(info.payload_offset, payload_offset, "payload offset line {}", lineno + 1);
+            assert_eq!(
+                info.payload_offset,
+                payload_offset,
+                "payload offset line {}",
+                lineno + 1
+            );
             assert_eq!(info.frame_count, frame_count, "count line {}", lineno + 1);
             let sizes_start = if self_delimited {
                 let packet_size: usize = parts[6].parse().unwrap();
                 let padding_size: usize = parts[7].parse().unwrap();
-                assert_eq!(info.packet_size, packet_size, "packet size line {}", lineno + 1);
-                assert_eq!(info.padding_size, padding_size, "padding size line {}", lineno + 1);
+                assert_eq!(
+                    info.packet_size,
+                    packet_size,
+                    "packet size line {}",
+                    lineno + 1
+                );
+                assert_eq!(
+                    info.padding_size,
+                    padding_size,
+                    "padding size line {}",
+                    lineno + 1
+                );
                 8
             } else {
-                assert_eq!(info.packet_size, bytes.len(), "regular packet size line {}", lineno + 1);
+                assert_eq!(
+                    info.packet_size,
+                    bytes.len(),
+                    "regular packet size line {}",
+                    lineno + 1
+                );
                 6
             };
             let sizes: Vec<usize> = parts[sizes_start..]
@@ -57,7 +82,12 @@ fn packet_reference_corpus() {
                 .collect();
             assert_eq!(info.frame_sizes, sizes, "sizes line {}", lineno + 1);
             let sum: usize = sizes.iter().sum();
-            assert_eq!(info.padding_offset, payload_offset + sum, "padding offset line {}", lineno + 1);
+            assert_eq!(
+                info.padding_offset,
+                payload_offset + sum,
+                "padding offset line {}",
+                lineno + 1
+            );
         }
         checked += 1;
     }
@@ -254,10 +284,18 @@ fn range_empty_frame_and_tell_invariant() {
     let mut rd = RangeDecoder::new(&data);
     for i in 0..100 {
         match i % 4 {
-            0 => { rd.decode_uint(3 + (i as u32 % 250)); }
-            1 => { rd.bits((i % 8) as u32); }
-            2 => { rd.decode_icdf(&[2, 1, 0], 2); }
-            _ => { rd.decode_laplace(9216, 8128); }
+            0 => {
+                rd.decode_uint(3 + (i as u32 % 250));
+            }
+            1 => {
+                rd.bits((i % 8) as u32);
+            }
+            2 => {
+                rd.decode_icdf(&[2, 1, 0], 2);
+            }
+            _ => {
+                rd.decode_laplace(9216, 8128);
+            }
         }
         assert_eq!(rd.tell(), (rd.tell_frac() + 7) / 8);
         assert!(rd.range() > (1u32 << 23));
@@ -302,7 +340,16 @@ fn reference_laplace_interval(f0: u32, decay: u32, fs: u32) -> (i32, u32, u32) {
 #[test]
 fn laplace_walk_matches_direct_tail() {
     for &(f0, decay) in &[(9216u32, 8128u32), (16384, 8000), (25600, 8128), (100, 1)] {
-        for fs in [0u32, 1, f0.saturating_sub(1), f0, f0 + 1, 10000, 20000, 32767] {
+        for fs in [
+            0u32,
+            1,
+            f0.saturating_sub(1),
+            f0,
+            f0 + 1,
+            10000,
+            20000,
+            32767,
+        ] {
             if fs >= 32768 {
                 continue;
             }
@@ -380,14 +427,22 @@ fn triangular_and_step_closed_forms() {
         for fs in 0..ft2 {
             let mut k = 0u32;
             loop {
-                let fl = if k <= h { 3 * k } else { 3 * (h + 1) + (k - h - 1) };
+                let fl = if k <= h {
+                    3 * k
+                } else {
+                    3 * (h + 1) + (k - h - 1)
+                };
                 let freq = if k <= h { 3 } else { 1 };
                 if fs >= fl && fs < fl + freq {
                     break;
                 }
                 k += 1;
             }
-            let got = if fs < 3 * (h + 1) { fs / 3 } else { h + 1 + (fs - 3 * (h + 1)) };
+            let got = if fs < 3 * (h + 1) {
+                fs / 3
+            } else {
+                h + 1 + (fs - 3 * (h + 1))
+            };
             assert_eq!(got, k, "step q={q} fs={fs}");
         }
     }
@@ -396,7 +451,9 @@ fn triangular_and_step_closed_forms() {
 #[test]
 fn overlapping_front_and_back_reads() {
     for len in [1usize, 2] {
-        let data: Vec<u8> = (0..len as u8).map(|x| x.wrapping_mul(73).wrapping_add(5)).collect();
+        let data: Vec<u8> = (0..len as u8)
+            .map(|x| x.wrapping_mul(73).wrapping_add(5))
+            .collect();
         let mut a = RangeDecoder::new(&data);
         let mut b = RangeDecoder::new(&data);
         for _ in 0..20 {
@@ -504,9 +561,22 @@ fn extension_worked_cases_and_limits() {
         (3, "030206", Ok(vec![(2, 3, "")])),
         (1, "010600ff", Ok(vec![(0, 3, "")])),
         (3, "0604", Ok(vec![(0, 3, ""), (1, 3, ""), (2, 3, "")])),
-        (2, "071105220 8", Ok(vec![(0, 3, "11"), (1, 3, "22"), (0, 4, "")])),
+        (
+            2,
+            "071105220 8",
+            Ok(vec![(0, 3, "11"), (1, 3, "22"), (0, 4, "")]),
+        ),
         (2, "4101aa04bbcc", Ok(vec![(0, 32, "aa"), (1, 32, "bbcc")])),
-        (2, "4101aa071104bbcc22", Ok(vec![(0, 32, "aa"), (0, 3, "11"), (1, 32, "bbcc"), (1, 3, "22")])),
+        (
+            2,
+            "4101aa071104bbcc22",
+            Ok(vec![
+                (0, 32, "aa"),
+                (0, 3, "11"),
+                (1, 32, "bbcc"),
+                (1, 3, "22"),
+            ]),
+        ),
         (2, "4101aa0501bb", Ok(vec![(0, 32, "aa"), (1, 32, "bb")])),
     ];
     for (f, hex, expected) in cases {
@@ -517,7 +587,11 @@ fn extension_worked_cases_and_limits() {
                 assert!(res.error.is_none(), "{} -> {:?}", hex, res);
                 let want: Vec<Extension> = exts
                     .iter()
-                    .map(|(fr, id, pl)| Extension { frame: *fr, id: *id, payload: hex_decode(pl) })
+                    .map(|(fr, id, pl)| Extension {
+                        frame: *fr,
+                        id: *id,
+                        payload: hex_decode(pl),
+                    })
                     .collect();
                 assert_eq!(res.extensions, want);
             }
@@ -550,9 +624,7 @@ fn extension_worked_cases_and_limits() {
 
 #[test]
 fn packet_query_helpers() {
-    use av_opus::packet::{
-        packet_get_nb_frames, samples_per_frame_48k,
-    };
+    use av_opus::packet::{packet_get_nb_frames, samples_per_frame_48k};
     // samples per frame table (packet-framing.md section 2).
     let expected = [
         480, 960, 1920, 2880, // SILK NB
@@ -572,7 +644,10 @@ fn packet_query_helpers() {
     assert_eq!(packet_get_nb_frames(&[0x08]).unwrap(), 1);
     assert_eq!(packet_get_nb_frames(&[0x09]).unwrap(), 2);
     assert_eq!(packet_get_nb_frames(&[0x0a]).unwrap(), 2);
-    assert_eq!(packet_get_nb_frames(&[0x0b]).unwrap_err(), Error::InvalidPacket);
+    assert_eq!(
+        packet_get_nb_frames(&[0x0b]).unwrap_err(),
+        Error::InvalidPacket
+    );
     // Does not reject M=0.
     assert_eq!(packet_get_nb_frames(&[0x0b, 0x00]).unwrap(), 0);
     assert_eq!(packet_get_nb_frames(&[0x0b, 0x05]).unwrap(), 5);

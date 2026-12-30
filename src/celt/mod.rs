@@ -3,13 +3,13 @@
 //! The bitstream logic is integer-exact; floating point is used only for
 //! energies, spectra and audio samples.
 
-pub mod tables;
 mod alloc;
 mod bands;
 mod plc;
-mod qext;
 pub mod pvq;
+mod qext;
 mod synth;
+pub mod tables;
 
 use crate::error::Error;
 use crate::range::RangeDecoder;
@@ -201,23 +201,33 @@ impl CeltDecoder {
             }
         }
 
-        let transient_sym = if lm > 0 && rd.tell() as i32 + 3 <= total { rd.decode_bit(3) } else { 0 };
+        let transient_sym = if lm > 0 && rd.tell() as i32 + 3 <= total {
+            rd.decode_bit(3)
+        } else {
+            0
+        };
         let transient = transient_sym != 0;
-        let intra_sym = if rd.tell() as i32 + 3 <= total { rd.decode_bit(3) } else { 0 };
+        let intra_sym = if rd.tell() as i32 + 3 <= total {
+            rd.decode_bit(3)
+        } else {
+            0
+        };
         let intra = intra_sym != 0;
 
         if !intra && self.last_kind != FrameKind::Normal && self.last_kind != FrameKind::None {
             self.energy_safety(lm, start_band, end_band);
         }
-        self.coarse_energy(rd, len_bytes, lm, stream_channels, start_band, end_band, intra);
-        let tf_change = self.time_frequency_flags(
+        self.coarse_energy(
             rd,
             len_bytes,
             lm,
-            transient,
+            stream_channels,
             start_band,
             end_band,
+            intra,
         );
+        let tf_change =
+            self.time_frequency_flags(rd, len_bytes, lm, transient, start_band, end_band);
         let spread = if rd.tell() as i32 + 4 <= total {
             rd.decode_icdf_u8(&[25, 23, 2, 0], 5) as usize
         } else {
@@ -232,7 +242,14 @@ impl CeltDecoder {
             end_band,
             transient,
         );
-        self.fine_energy(rd, len_bytes, stream_channels, start_band, end_band, &allocation);
+        self.fine_energy(
+            rd,
+            len_bytes,
+            stream_channels,
+            start_band,
+            end_band,
+            &allocation,
+        );
 
         let phase_disabled = if self.phase_inversion_configured {
             self.phase_inversion_disabled
@@ -253,44 +270,45 @@ impl CeltDecoder {
                 &allocation,
             ));
         }
-        let (mut spectrum, masks, band_seed) = if let (Some(x), Some(info)) = (xrd.as_mut(), qinfo.as_ref()) {
-            let x_total = 64 * x.storage() as i32;
-            let mut xb = [0i32; 21];
-            xb.copy_from_slice(&info.x_bits[..21]);
-            bands::decode_bands_impl(
-                rd,
-                &allocation,
-                lm,
-                stream_channels,
-                start_band,
-                end_band,
-                transient,
-                spread,
-                tf_change,
-                total8,
-                phase_disabled,
-                self.noise_seed,
-                Some(x),
-                x_total,
-                xb,
-                false,
-            )
-        } else {
-            decode_bands(
-                rd,
-                &allocation,
-                lm,
-                stream_channels,
-                start_band,
-                end_band,
-                transient,
-                spread,
-                tf_change,
-                total8,
-                phase_disabled,
-                self.noise_seed,
-            )
-        };
+        let (mut spectrum, masks, band_seed) =
+            if let (Some(x), Some(info)) = (xrd.as_mut(), qinfo.as_ref()) {
+                let x_total = 64 * x.storage() as i32;
+                let mut xb = [0i32; 21];
+                xb.copy_from_slice(&info.x_bits[..21]);
+                bands::decode_bands_impl(
+                    rd,
+                    &allocation,
+                    lm,
+                    stream_channels,
+                    start_band,
+                    end_band,
+                    transient,
+                    spread,
+                    tf_change,
+                    total8,
+                    phase_disabled,
+                    self.noise_seed,
+                    Some(x),
+                    x_total,
+                    xb,
+                    false,
+                )
+            } else {
+                decode_bands(
+                    rd,
+                    &allocation,
+                    lm,
+                    stream_channels,
+                    start_band,
+                    end_band,
+                    transient,
+                    spread,
+                    tf_change,
+                    total8,
+                    phase_disabled,
+                    self.noise_seed,
+                )
+            };
 
         let mut extra_spectrum = None;
         let mut extra_count = 0usize;
@@ -392,7 +410,14 @@ impl CeltDecoder {
         self.last_error = rd.error() || xrd.as_ref().map(|x| x.error()).unwrap_or(false);
 
         self.rebuild_overlap_tail();
-        self.scale_spectrum(&mut spectrum, lm, stream_channels, start_band, end_band, extra_count);
+        self.scale_spectrum(
+            &mut spectrum,
+            lm,
+            stream_channels,
+            start_band,
+            end_band,
+            extra_count,
+        );
         let samples = synth::synthesize(
             &mut self.synth,
             &spectrum,
@@ -484,8 +509,8 @@ impl CeltDecoder {
             for i in start..end {
                 let e = self.energy[c][i];
                 if e < self.energy1[c][i].max(self.energy2[c][i]) {
-                    let slope = (2.0f32)
-                        .min((self.energy1[c][i] - e).max((self.energy2[c][i] - e) / 2.0));
+                    let slope =
+                        (2.0f32).min((self.energy1[c][i] - e).max((self.energy2[c][i] - e) / 2.0));
                     self.energy[c][i] = (e - (1 + missing) as f32 * slope.max(0.0)).max(-20.0);
                 } else {
                     self.energy[c][i] = e.min(self.energy1[c][i]).min(self.energy2[c][i]);
@@ -506,7 +531,12 @@ impl CeltDecoder {
         intra: bool,
     ) {
         const ALPHA: [f32; 4] = [29440.0 / 32768.0, 26112.0 / 32768.0, 21248.0 / 32768.0, 0.5];
-        const BETA: [f32; 4] = [30147.0 / 32768.0, 22282.0 / 32768.0, 12124.0 / 32768.0, 6554.0 / 32768.0];
+        const BETA: [f32; 4] = [
+            30147.0 / 32768.0,
+            22282.0 / 32768.0,
+            12124.0 / 32768.0,
+            6554.0 / 32768.0,
+        ];
         let alpha = if intra { 0.0 } else { ALPHA[lm] };
         let beta = if intra { 4915.0 / 32768.0 } else { BETA[lm] };
         let mut prev = [0.0f32; 2];
@@ -526,7 +556,11 @@ impl CeltDecoder {
                         _ => 1,
                     }
                 } else if left == 1 {
-                    if rd.decode_bit(1) != 0 { -1 } else { 0 }
+                    if rd.decode_bit(1) != 0 {
+                        -1
+                    } else {
+                        0
+                    }
                 } else {
                     -1
                 };
@@ -572,7 +606,8 @@ impl CeltDecoder {
         }
         let mut change = [0i32; 21];
         for i in start..end {
-            change[i] = tables::TF_ADJUST[lm][4 * transient as usize + 2 * select + flags[i] as usize];
+            change[i] =
+                tables::TF_ADJUST[lm][4 * transient as usize + 2 * select + flags[i] as usize];
         }
         change
     }
@@ -677,7 +712,11 @@ impl CeltDecoder {
                 if filled {
                     let n = w * m;
                     let energy: f32 = spectrum[c][at..at + n].iter().map(|x| x * x).sum();
-                    let scale = if energy > 0.0 { 1.0 / energy.sqrt() } else { 0.0 };
+                    let scale = if energy > 0.0 {
+                        1.0 / energy.sqrt()
+                    } else {
+                        0.0
+                    };
                     for x in &mut spectrum[c][at..at + n] {
                         *x *= scale;
                     }
@@ -697,9 +736,8 @@ impl CeltDecoder {
                     self.energy1[c][i] = self.energy1[c][i].min(self.energy[c][i]);
                 }
                 let lost = self.loss_duration + m as u32;
-                self.energy_bg[c][i] = (self.energy_bg[c][i]
-                    + 0.001 * lost.min(160) as f32)
-                    .min(self.energy[c][i]);
+                self.energy_bg[c][i] =
+                    (self.energy_bg[c][i] + 0.001 * lost.min(160) as f32).min(self.energy[c][i]);
                 if i < start || i >= end {
                     self.energy[c][i] = 0.0;
                     self.energy1[c][i] = -28.0;
@@ -723,9 +761,8 @@ impl CeltDecoder {
             let n = (tables::BAND_EDGES[i + 1] - tables::BAND_EDGES[i]) * m;
             let at = tables::BAND_EDGES[i] * m;
             for c in 0..channels {
-                let amp = 2.0f32.powf(
-                    (self.energy[c][i] + tables::ENERGY_MEAN[i] as f32 / 16.0).min(32.0),
-                );
+                let amp = 2.0f32
+                    .powf((self.energy[c][i] + tables::ENERGY_MEAN[i] as f32 / 16.0).min(32.0));
                 for x in &mut spectrum[c][at..at + n] {
                     *x *= amp;
                 }

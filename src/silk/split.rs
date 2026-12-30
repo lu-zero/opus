@@ -76,9 +76,4 @@ pub const SPLIT_D3: &[&[u32]] = &[
     &[1, 2, 4, 7, 13, 21, 28, 34, 36, 34, 28, 21, 13, 7, 4, 2, 1],
 ];
 
-pub const SPLIT_PDF_FULL: [&[&[u32]]; 4] = [
-    SPLIT_D0,
-    SPLIT_D1,
-    SPLIT_D2,
-    SPLIT_D3,
-];
+pub const SPLIT_PDF_FULL: [&[&[u32]]; 4] = [SPLIT_D0, SPLIT_D1, SPLIT_D2, SPLIT_D3];

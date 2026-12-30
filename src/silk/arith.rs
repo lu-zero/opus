@@ -66,7 +66,11 @@ pub fn lead(x: u32) -> u32 {
 
 #[inline]
 pub fn bits(x: u32) -> u32 {
-    if x == 0 { 0 } else { 32 - x.leading_zeros() }
+    if x == 0 {
+        0
+    } else {
+        32 - x.leading_zeros()
+    }
 }
 
 /// Reciprocal approximation from SILK overview section 2.
@@ -136,9 +140,7 @@ pub fn root(x: i32) -> i32 {
 
 #[inline]
 pub fn next(seed: i32) -> i32 {
-    seed
-        .wrapping_mul(196314165)
-        .wrapping_add(907633515)
+    seed.wrapping_mul(196314165).wrapping_add(907633515)
 }
 
 /// Gain exponential from parameters section 1.

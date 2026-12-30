@@ -99,12 +99,26 @@ fn run_vector(number: u32) {
     let mut decoder = SilkDecoder::new();
     let mut total = 0usize;
     for (packet, reference) in packets.iter().zip(references.iter()) {
-        assert_eq!(packet.len(), reference.size, "packet {} size", reference.index);
+        assert_eq!(
+            packet.len(),
+            reference.size,
+            "packet {} size",
+            reference.index
+        );
         let info = parse_packet(packet, false).unwrap();
-        assert_eq!(info.frame_count, reference.frames, "packet {} frames", reference.index);
+        assert_eq!(
+            info.frame_count, reference.frames,
+            "packet {} frames",
+            reference.index
+        );
         let spf = samples_per_frame_48k(info.config);
         assert_eq!(spf, reference.spf, "packet {} spf", reference.index);
-        assert_eq!(if info.stereo { 2 } else { 1 }, reference.ch, "packet {} channels", reference.index);
+        assert_eq!(
+            if info.stereo { 2 } else { 1 },
+            reference.ch,
+            "packet {} channels",
+            reference.index
+        );
         let internal = internal_for_config(info.config);
         let stream_channels = if info.stereo { 2 } else { 1 };
         let mut pcm = Vec::new();
@@ -127,14 +141,31 @@ fn run_vector(number: u32) {
             }
             pcm.extend_from_slice(&out[..spf * 2]);
         }
-        assert_eq!(pcm.len() / 2, reference.samples, "packet {} samples", reference.index);
-        assert_eq!(last_range, reference.range, "packet {} range", reference.index);
+        assert_eq!(
+            pcm.len() / 2,
+            reference.samples,
+            "packet {} samples",
+            reference.index
+        );
+        assert_eq!(
+            last_range, reference.range,
+            "packet {} range",
+            reference.index
+        );
         let actual_hash = hash_samples(&pcm);
-        assert_eq!(actual_hash, reference.hash, "packet {} hash actual={:016x} expected={:016x}", reference.index, actual_hash, reference.hash);
+        assert_eq!(
+            actual_hash, reference.hash,
+            "packet {} hash actual={:016x} expected={:016x}",
+            reference.index, actual_hash, reference.hash
+        );
         total += reference.samples;
     }
     assert_eq!(total, expected_total, "vector {number} total");
-    println!("vector {number:02}: {} packets, {} samples per channel", references.len(), total);
+    println!(
+        "vector {number:02}: {} packets, {} samples per channel",
+        references.len(),
+        total
+    );
 }
 
 #[test]
@@ -169,12 +200,27 @@ fn decode_packet(
         let mut out = vec![0i16; samples * channels];
         let written = if frame.len() <= 1 {
             decoder
-                .conceal(output_rate, channels, stream_channels, internal, spf, &mut out)
+                .conceal(
+                    output_rate,
+                    channels,
+                    stream_channels,
+                    internal,
+                    spf,
+                    &mut out,
+                )
                 .unwrap()
         } else {
             let mut rd = RangeDecoder::new(frame);
             decoder
-                .decode(&mut rd, output_rate, channels, stream_channels, internal, spf, &mut out)
+                .decode(
+                    &mut rd,
+                    output_rate,
+                    channels,
+                    stream_channels,
+                    internal,
+                    spf,
+                    &mut out,
+                )
                 .unwrap()
         };
         assert_eq!(written, samples);
@@ -205,7 +251,10 @@ fn rates_and_channel_modes() {
                     internal,
                 );
                 let expected = info.frame_count * spf * output_rate as usize / 48000;
-                assert_eq!(written, expected, "vector {number} rate {output_rate} channels {channels}");
+                assert_eq!(
+                    written, expected,
+                    "vector {number} rate {output_rate} channels {channels}"
+                );
                 assert_eq!(pcm.len(), expected * channels);
             }
         }
@@ -243,7 +292,14 @@ fn plc_cng_and_fade_in_sanity() {
         let internal = internal_for_config(info.config);
         let stream_channels = if info.stereo { 2 } else { 1 };
         let mut decoder = SilkDecoder::new();
-        decode_packet(&mut decoder, &packets[0], 48000, 2, stream_channels, internal);
+        decode_packet(
+            &mut decoder,
+            &packets[0],
+            48000,
+            2,
+            stream_channels,
+            internal,
+        );
         for _ in 0..2 {
             let info = parse_packet(&packets[1], false).unwrap();
             let spf = samples_per_frame_48k(info.config);
@@ -254,7 +310,14 @@ fn plc_cng_and_fade_in_sanity() {
             assert_eq!(written, spf);
         }
         // This good frame follows losses and exercises fade-in.
-        decode_packet(&mut decoder, &packets[1], 48000, 2, stream_channels, internal);
+        decode_packet(
+            &mut decoder,
+            &packets[1],
+            48000,
+            2,
+            stream_channels,
+            internal,
+        );
     }
 }
 
@@ -278,15 +341,7 @@ fn fec_and_loss_sanity() {
                 } else {
                     let mut rd = RangeDecoder::new(frame);
                     let written = decoder
-                        .decode_fec(
-                            &mut rd,
-                            48000,
-                            2,
-                            stream_channels,
-                            internal,
-                            spf,
-                            &mut out,
-                        )
+                        .decode_fec(&mut rd, 48000, 2, stream_channels, internal, spf, &mut out)
                         .unwrap();
                     assert_eq!(written, spf);
                 }
@@ -350,6 +405,9 @@ fn same_rate_resampler_delays() {
         let internal = internal_for_config(info.config);
         let mut decoder = SilkDecoder::new();
         let (pcm, _) = decode_packet(&mut decoder, packet, internal, 1, 1, internal);
-        assert!(pcm[..delay + 1].iter().all(|&x| x == 0), "vector {number} delay {delay}");
+        assert!(
+            pcm[..delay + 1].iter().all(|&x| x == 0),
+            "vector {number} delay {delay}"
+        );
     }
 }

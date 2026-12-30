@@ -1,6 +1,6 @@
 //! SILK excitation and short-term/long-term synthesis.
 
-use super::arith::{lim16, lim32, mul16, next, ratio, rnd, recip, wrap16};
+use super::arith::{lim16, lim32, mul16, next, ratio, recip, rnd, wrap16};
 use super::filters::{lsf_to_filter, shrink16, MAX_LSF};
 use super::params::FrameParams;
 use super::state::{ChannelState, SignalType};
@@ -91,10 +91,8 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
         };
         channel.last_gain = k_gain;
 
-        let transition = was_lost
-            && previous_signal.voiced()
-            && !p.signal_type.voiced()
-            && (s == 0 || s == 1);
+        let transition =
+            was_lost && previous_signal.voiced() && !p.signal_type.voiced() && (s == 0 || s == 1);
         let voiced = p.signal_type.voiced() || transition;
         let lag = if transition { previous_lag } else { p.lag[s] };
         let mut b = if transition {
@@ -218,7 +216,11 @@ pub fn mix_frame(
         } else {
             mid[i - 2]
         };
-        let side_prev1 = if i == 0 { previous_side[1] } else { side_samples[i - 1] };
+        let side_prev1 = if i == 0 {
+            previous_side[1]
+        } else {
+            side_samples[i - 1]
+        };
         let (w0, w1) = if i < j_len {
             let step0 = rnd(
                 wrap16(weights[0].wrapping_sub(previous_weights[0])).wrapping_mul(d),

@@ -95,9 +95,7 @@ fn fft_positive(input: &[Complex]) -> Vec<Complex> {
         }
         return out;
     }
-    let p = (2..=n)
-        .find(|p| n % p == 0)
-        .unwrap_or(n);
+    let p = (2..=n).find(|p| n % p == 0).unwrap_or(n);
     let m = n / p;
     let mut parts = Vec::with_capacity(p);
     for r in 0..p {
@@ -116,10 +114,8 @@ fn fft_positive(input: &[Complex]) -> Vec<Complex> {
                 re: angle.cos(),
                 im: angle.sin(),
             };
-            sum.re += parts[r][k % m].re * rotation.re
-                - parts[r][k % m].im * rotation.im;
-            sum.im += parts[r][k % m].re * rotation.im
-                + parts[r][k % m].im * rotation.re;
+            sum.re += parts[r][k % m].re * rotation.re - parts[r][k % m].im * rotation.im;
+            sum.im += parts[r][k % m].re * rotation.im + parts[r][k % m].im * rotation.re;
         }
         out[k] = sum;
     }
@@ -238,10 +234,9 @@ pub(crate) fn comb(x: &[f32], n: usize, period: i32, gain: f32, tapset: usize) -
     };
     let nn = n as isize;
     let (g0, g1, g2) = taps(tapset);
-    gain
-        * (g0 * at(nn - t)
-            + g1 * (at(nn - t + 1) + at(nn - t - 1))
-            + g2 * (at(nn - t + 2) + at(nn - t - 2)))
+    gain * (g0 * at(nn - t)
+        + g1 * (at(nn - t + 1) + at(nn - t - 1))
+        + g2 * (at(nn - t + 2) + at(nn - t - 2)))
 }
 
 fn filter_segment(
@@ -322,8 +317,7 @@ pub fn synthesize(
             let mut block_out = vec![0.0; h];
             for i in 0..60 {
                 block_out[i] = state.tails[c][i] * w[119 - i] - r[59 - i] * w[i];
-                block_out[119 - i] =
-                    state.tails[c][i] * w[i] + r[59 - i] * w[119 - i];
+                block_out[119 - i] = state.tails[c][i] * w[i] + r[59 - i] * w[119 - i];
             }
             for t in 120..h {
                 block_out[t] = r[t - 60];
@@ -413,7 +407,11 @@ mod tests {
                         * (k as f64 + 0.5);
                     want += x[k] as f64 * angle.cos();
                 }
-                assert!((got[j] as f64 - want).abs() < 2e-3, "h={h} j={j} got={} want={want}", got[j]);
+                assert!(
+                    (got[j] as f64 - want).abs() < 2e-3,
+                    "h={h} j={j} got={} want={want}",
+                    got[j]
+                );
             }
         }
     }

@@ -1,6 +1,4 @@
-use av_opus::{
-    multistream::OpusHead, Error, MultistreamDecoder, OpusDecoder, ProjectionDecoder,
-};
+use av_opus::{multistream::OpusHead, Error, MultistreamDecoder, OpusDecoder, ProjectionDecoder};
 
 fn make_opus_head(family: u8, channels: u8, table: &[u8], matrix: &[u8]) -> Vec<u8> {
     let mut v = Vec::new();
@@ -45,8 +43,7 @@ fn opus_head_families_and_errors() {
 
     // Family 1: 4 channels, 3 streams, 1 coupled, mapping [0,1,2,3] -> invalid
     // because mapping 3 >= K=4? 3 < 4 valid. Use N=2, M=1 => K=3, mapping 3 invalid.
-    let h =
-        OpusHead::parse(&make_opus_head(1, 4, &[2, 1, 0, 1, 2, 255], &[])).unwrap();
+    let h = OpusHead::parse(&make_opus_head(1, 4, &[2, 1, 0, 1, 2, 255], &[])).unwrap();
     assert_eq!(h.streams, 2);
     assert_eq!(h.coupled_streams, 1);
     assert_eq!(h.mapping, vec![0, 1, 2, 255]);
@@ -93,7 +90,10 @@ fn opus_head_families_and_errors() {
 
     // Bad magic / too short.
     assert_eq!(OpusHead::parse(&[]), Err(Error::InvalidPacket));
-    assert_eq!(OpusHead::parse(b"OpusHed").unwrap_err(), Error::InvalidPacket);
+    assert_eq!(
+        OpusHead::parse(b"OpusHed").unwrap_err(),
+        Error::InvalidPacket
+    );
     let mut v = make_opus_head(0, 1, &[], &[]);
     v[0] = b'X';
     assert_eq!(OpusHead::parse(&v), Err(Error::InvalidPacket));
@@ -229,8 +229,7 @@ fn projection_float_and_16bit() {
         0, 16384, 16384, -8192, // k=1
     ];
     matrix.copy_from_slice(&vals);
-    let mut proj_f =
-        MultistreamDecoder::new_projection(48000, c, 1, 1, &matrix).unwrap();
+    let mut proj_f = MultistreamDecoder::new_projection(48000, c, 1, 1, &matrix).unwrap();
     let mut pf = vec![0f32; 5760 * c];
     let np = proj_f.decode_float(pkt, &mut pf, false).unwrap();
     assert_eq!(np, n);
@@ -252,8 +251,7 @@ fn projection_float_and_16bit() {
     }
 
     // 16-bit projection: integer formula with wrapping sum.
-    let mut proj_i =
-        MultistreamDecoder::new_projection(48000, c, 1, 1, &matrix).unwrap();
+    let mut proj_i = MultistreamDecoder::new_projection(48000, c, 1, 1, &matrix).unwrap();
     let mut pi = vec![0i16; 5760 * c];
     let npi = proj_i.decode(pkt, &mut pi, false).unwrap();
     assert_eq!(npi, n);
@@ -500,7 +498,11 @@ fn projection_reference_with_matrices() {
                 h ^= (v as u16) as u64;
                 h = h.wrapping_mul(0x100000001b3);
             }
-            assert_eq!(format!("{h:016x}"), ref_matrix_hash, "matrix hash order {order} channels {channels}");
+            assert_eq!(
+                format!("{h:016x}"),
+                ref_matrix_hash,
+                "matrix hash order {order} channels {channels}"
+            );
         }
 
         // Reproduce the reference planar input with xorshift32 seeded 0x12345678.

@@ -344,8 +344,7 @@ fn real_weights_dred_features_and_neural_plc() {
         Ok(p) => p,
         Err(_) => return,
     };
-    let cache = av_opus::neural_plc::WeightCache::from_path(&path)
-        .expect("WeightCache::from_path");
+    let cache = av_opus::neural_plc::WeightCache::from_path(&path).expect("WeightCache::from_path");
     assert_eq!(cache.file().records().count(), 419);
     let plc = av_opus::neural_plc::NeuralPlc::with_weights(cache.file())
         .expect("NeuralPlc::with_weights");
@@ -361,13 +360,15 @@ fn real_weights_dred_features_and_neural_plc() {
     let features = model.features(&decoded).expect("DredModel::features");
     assert!(features.len() >= 1);
     let expected: [f32; 20] = [
-        12.139, 0.324, 0.705, -0.858, -0.296, 0.562, -0.655, -2.144, -1.428, -0.286,
-        0.695, 1.181, 0.337, -0.079, -0.116, 0.258, 0.008, 0.179, 1.209, -0.074,
+        12.139, 0.324, 0.705, -0.858, -0.296, 0.562, -0.655, -2.144, -1.428, -0.286, 0.695, 1.181,
+        0.337, -0.079, -0.116, 0.258, 0.008, 0.179, 1.209, -0.074,
     ];
     let mut max_diff = 0.0f32;
     for i in 0..20 {
         let diff = (features[0][i] - expected[i]).abs();
-        if diff > max_diff { max_diff = diff; }
+        if diff > max_diff {
+            max_diff = diff;
+        }
         assert!(
             diff <= 0.01,
             "DRED feature 0[{i}]: got {}, want {}, diff {}",

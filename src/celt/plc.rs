@@ -19,7 +19,14 @@ impl CeltDecoder {
                 let mut extended = history.clone();
                 extended.extend(z.iter().copied());
                 let at = history.len() + n;
-                u[n] = z[n] - comb(&extended, at, self.synth.post_current.period, self.synth.post_current.gain, self.synth.post_current.tapset);
+                u[n] = z[n]
+                    - comb(
+                        &extended,
+                        at,
+                        self.synth.post_current.period,
+                        self.synth.post_current.gain,
+                        self.synth.post_current.tapset,
+                    );
             }
             for i in 0..60 {
                 self.synth.tails[c][i] = w[i] * u[119 - i] + w[119 - i] * u[i];
@@ -46,9 +53,26 @@ impl CeltDecoder {
         let use_noise = self.loss_duration >= 40 || start_band != 0 || self.holdoff;
         self.loss_duration = (self.loss_duration + units as u32).min(10000);
         if use_noise {
-            self.conceal_noise(m, lm, start_band, end_band, output_channels, output_rate, out)
+            self.conceal_noise(
+                m,
+                lm,
+                start_band,
+                end_band,
+                output_channels,
+                output_rate,
+                out,
+            )
         } else {
-            self.conceal_periodic(m, lm, start_band, end_band, stream_channels, output_channels, output_rate, out)
+            self.conceal_periodic(
+                m,
+                lm,
+                start_band,
+                end_band,
+                stream_channels,
+                output_channels,
+                output_rate,
+                out,
+            )
         }
     }
 
@@ -81,7 +105,11 @@ impl CeltDecoder {
                     *x = ((seed as i32) >> 20) as f32;
                 }
                 let energy: f32 = spectrum[c][at..at + count].iter().map(|x| x * x).sum();
-                let scale = if energy > 0.0 { 1.0 / energy.sqrt() } else { 0.0 };
+                let scale = if energy > 0.0 {
+                    1.0 / energy.sqrt()
+                } else {
+                    0.0
+                };
                 let amp = 2.0f32.powf((self.energy[c][i] + ENERGY_MEAN[i] as f32 / 16.0).min(32.0));
                 for x in &mut spectrum[c][at..at + count] {
                     *x *= scale * amp;
@@ -151,7 +179,11 @@ impl CeltDecoder {
             let decay = if first {
                 let p = period as usize;
                 let e1 = 1.0 + excitation[x - p..].iter().map(|v| v * v).sum::<f32>();
-                let e2 = 1.0 + excitation[x - 2 * p..x - p].iter().map(|v| v * v).sum::<f32>();
+                let e2 = 1.0
+                    + excitation[x - 2 * p..x - p]
+                        .iter()
+                        .map(|v| v * v)
+                        .sum::<f32>();
                 let d = (e1.min(e2) / e2).sqrt();
                 self.stored_decay[c] = d;
                 d
@@ -159,7 +191,16 @@ impl CeltDecoder {
                 self.stored_decay[c]
             };
             let long_period = longer_period(&excitation, period as usize);
-            let s = extrapolate(&history, &excitation, &lpc, period as usize, long_period, n, fade, decay);
+            let s = extrapolate(
+                &history,
+                &excitation,
+                &lpc,
+                period as usize,
+                long_period,
+                n,
+                fade,
+                decay,
+            );
             blocks[c] = s;
         }
 
@@ -235,7 +276,11 @@ fn levinson(ac: &[f32], order: usize, limit: f32) -> Vec<f32> {
 fn autocorrelation(x: &[f32], order: usize) -> Vec<f32> {
     let mut ac = vec![0.0; order + 1];
     for lag in 0..=order {
-        ac[lag] = x[lag..].iter().zip(&x[..x.len() - lag]).map(|(a, b)| a * b).sum();
+        ac[lag] = x[lag..]
+            .iter()
+            .zip(&x[..x.len() - lag])
+            .map(|(a, b)| a * b)
+            .sum();
     }
     ac[0] *= 1.0001;
     for i in 1..=order {
@@ -324,7 +369,11 @@ fn extrapolate(
                 s[index as usize]
             } else {
                 let back = (-index - 1) as usize;
-                if back < history.len() { history[history.len() - 1 - back] } else { 0.0 }
+                if back < history.len() {
+                    history[history.len() - 1 - back]
+                } else {
+                    0.0
+                }
             };
             v -= a * previous;
         }
@@ -337,7 +386,11 @@ fn extrapolate(
         let ratio = ((s1 + 1.0) / (s2 + 1.0)).sqrt();
         let w = super::pvq::window();
         for i in 0..lx {
-            s[i] *= if i < 120 { 1.0 - w[i] * (1.0 - ratio) } else { ratio };
+            s[i] *= if i < 120 {
+                1.0 - w[i] * (1.0 - ratio)
+            } else {
+                ratio
+            };
         }
     }
     let _ = period;
@@ -387,7 +440,11 @@ fn period_search(state: &super::synth::SynthState, output_channels: usize) -> u3
     let mut white = vec![0.0; p.len()];
     for n in 0..p.len() {
         let at = |k: isize| -> f32 {
-            if k < 0 { 0.0 } else { p[k as usize] }
+            if k < 0 {
+                0.0
+            } else {
+                p[k as usize]
+            }
         };
         white[n] = p[n]
             + (a[0] + 0.8) * at(n as isize - 1)
@@ -408,7 +465,11 @@ fn period_search(state: &super::synth::SynthState, output_channels: usize) -> u3
             c += q[2 * j] * v;
             y += v * v;
         }
-        let score = if c > 0.0 { c * c / y.max(1.0) } else { f32::NEG_INFINITY };
+        let score = if c > 0.0 {
+            c * c / y.max(1.0)
+        } else {
+            f32::NEG_INFINITY
+        };
         if score > best[0] {
             best = [score, best[0]];
             coarse = [d, coarse[0]];
@@ -420,7 +481,9 @@ fn period_search(state: &super::synth::SynthState, output_channels: usize) -> u3
     let mut correlations = [0.0f32; 310];
     let mut scores = [f32::NEG_INFINITY; 310];
     for d in 0..=309 {
-        if (d as isize - 2 * coarse[0] as isize).abs() > 2 && (d as isize - 2 * coarse[1] as isize).abs() > 2 {
+        if (d as isize - 2 * coarse[0] as isize).abs() > 2
+            && (d as isize - 2 * coarse[1] as isize).abs() > 2
+        {
             continue;
         }
         let mut c = 0.0f32;

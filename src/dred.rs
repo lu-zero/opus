@@ -412,14 +412,7 @@ impl DredModel {
     pub fn from_weight_file(file: &WeightFile) -> Result<Self, NnError> {
         let hidden_init =
             Dense::from_file(file, "dec_hidden_init", 50, 128, Activation::Tanh, false)?;
-        let gru_init = Dense::from_file(
-            file,
-            "dec_gru_init",
-            128,
-            320,
-            Activation::Tanh,
-            true,
-        )?;
+        let gru_init = Dense::from_file(file, "dec_gru_init", 128, 320, Activation::Tanh, true)?;
         let dense1 = Dense::from_file(file, "dec_dense1", 26, 96, Activation::Tanh, false)?;
         let mut gru = Vec::with_capacity(5);
         let mut glu = Vec::with_capacity(5);

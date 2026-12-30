@@ -1,16 +1,12 @@
 //! SILK packet loss concealment, comfort noise and fade-in.
 
-use super::arith::{div, energy, lim16, lim32, mul16, next, recip, root, rnd, wrap16};
+use super::arith::{div, energy, lim16, lim32, mul16, next, recip, rnd, root, wrap16};
 use super::filters::{gain_ok, lsf_to_filter, shrink16, MAX_LSF};
 use super::params::FrameParams;
 use super::state::{ChannelState, SignalType};
 use super::synthesis::SynthesisResult;
 
-pub fn after_good(
-    channel: &mut ChannelState,
-    p: &FrameParams,
-    result: &mut SynthesisResult,
-) {
+pub fn after_good(channel: &mut ChannelState, p: &FrameParams, result: &mut SynthesisResult) {
     let fs = channel.rate / 1000;
     let wide = p.wide;
     let d = if wide { 16 } else { 10 };
@@ -25,7 +21,9 @@ pub fn after_good(
                 break;
             }
             let s = p.subframes - 1 - j;
-            let sum = p.ltp_filters[s].iter().fold(0i32, |a, &b| a.wrapping_add(b));
+            let sum = p.ltp_filters[s]
+                .iter()
+                .fold(0i32, |a, &b| a.wrapping_add(b));
             if sum > 0 && (!found || sum > best) {
                 best = sum;
                 found = true;
@@ -46,7 +44,11 @@ pub fn after_good(
         channel.plc.lag_estimate = (18 * fs as i32) << 8;
     }
     channel.plc.filter = result.a1;
-    channel.plc.last_ltp_scale = if p.signal_type.voiced() { p.ltp_scale } else { 0 };
+    channel.plc.last_ltp_scale = if p.signal_type.voiced() {
+        p.ltp_scale
+    } else {
+        0
+    };
     channel.plc.last_gains = [p.gains[p.subframes - 2], p.gains[p.subframes - 1]];
     channel.plc.subframe_len = p.n / p.subframes;
     channel.plc.subframe_count = p.subframes;
@@ -79,8 +81,7 @@ fn learn_comfort_noise(channel: &mut ChannelState, p: &FrameParams, d: usize) {
     let move_count = (p.subframes - 1) * n;
     channel.plc.noise_excitation.copy_within(0..move_count, n);
     let from = largest * n;
-    channel.plc.noise_excitation[..n]
-        .copy_from_slice(&channel.excitation[from..from + n]);
+    channel.plc.noise_excitation[..n].copy_from_slice(&channel.excitation[from..from + n]);
     for s in 0..p.subframes {
         let k = p.gains[s];
         let ng = channel.plc.noise_gain;
@@ -210,7 +211,10 @@ pub fn conceal(
         g = ((ah as i64 * g as i64) >> 15) as i32;
         q = ((q as i64 * an as i64) >> 15) as i32;
         channel.plc.noise_level = q;
-        channel.plc.lag_estimate = channel.plc.lag_estimate.wrapping_add(mul16(channel.plc.lag_estimate, 655));
+        channel.plc.lag_estimate = channel
+            .plc
+            .lag_estimate
+            .wrapping_add(mul16(channel.plc.lag_estimate, 655));
         channel.plc.lag_estimate = channel.plc.lag_estimate.min((18 * fs_khz as i32) << 8);
         lag = rnd(channel.plc.lag_estimate, 8).max(0) as usize;
     }
@@ -266,8 +270,8 @@ fn add_comfort_noise(
     let a = mul16(q, k1);
     let c = channel.plc.noise_gain;
     let level = if a >= (1 << 21) || c > (1 << 23) {
-        let x = ((c >> 16) as i64 * (c >> 16) as i64)
-            - ((((a >> 16) as i64 * (a >> 16) as i64) << 5));
+        let x =
+            ((c >> 16) as i64 * (c >> 16) as i64) - (((a >> 16) as i64 * (a >> 16) as i64) << 5);
         root_wide(x).wrapping_shl(16)
     } else {
         let x = mul16(c, c) as i64 - ((mul16(a, a) as i64) << 5);
@@ -294,7 +298,10 @@ fn add_comfort_noise(
         let noise = lim16(rnd(mul16(nz[pos], level >> 6), 8));
         output[i] = lim16(output[i].wrapping_add(noise));
     }
-    channel.plc.noise_filter_memory.copy_from_slice(&nz[16 + n - 16..16 + n]);
+    channel
+        .plc
+        .noise_filter_memory
+        .copy_from_slice(&nz[16 + n - 16..16 + n]);
 }
 
 fn root_wide(x: i64) -> i32 {

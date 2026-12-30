@@ -1059,13 +1059,21 @@ impl Vocoder {
         )?;
         let cond_gain_dense = float_linear_alias(
             file,
-            &["sig_net_cond_gain_dense", "cond_net_cond_gain_dense", "cond_gain_dense"],
+            &[
+                "sig_net_cond_gain_dense",
+                "cond_net_cond_gain_dense",
+                "cond_gain_dense",
+            ],
             80,
             1,
         )?;
         let gain_dense_out = float_linear_alias(
             file,
-            &["sig_net_gain_dense_out", "cond_net_gain_dense_out", "gain_dense_out"],
+            &[
+                "sig_net_gain_dense_out",
+                "cond_net_gain_dense_out",
+                "gain_dense_out",
+            ],
             192,
             4,
         )?;
@@ -1082,7 +1090,11 @@ impl Vocoder {
         );
         let fwc0_glu = int8_linear_alias(
             file,
-            &["sig_net_fwc0_glu_gate", "cond_net_fwc0_glu_gate", "fwc0_glu_gate"],
+            &[
+                "sig_net_fwc0_glu_gate",
+                "cond_net_fwc0_glu_gate",
+                "fwc0_glu_gate",
+            ],
             192,
             192,
         )?;
@@ -1096,7 +1108,11 @@ impl Vocoder {
             )?,
             int8_linear_alias(
                 file,
-                &["sig_net_gru1_recurrent", "cond_net_gru1_recurrent", "gru1_recurrent"],
+                &[
+                    "sig_net_gru1_recurrent",
+                    "cond_net_gru1_recurrent",
+                    "gru1_recurrent",
+                ],
                 160,
                 480,
             )?,
@@ -1111,7 +1127,11 @@ impl Vocoder {
             )?,
             int8_linear_alias(
                 file,
-                &["sig_net_gru2_recurrent", "cond_net_gru2_recurrent", "gru2_recurrent"],
+                &[
+                    "sig_net_gru2_recurrent",
+                    "cond_net_gru2_recurrent",
+                    "gru2_recurrent",
+                ],
                 128,
                 384,
             )?,
@@ -1126,26 +1146,42 @@ impl Vocoder {
             )?,
             int8_linear_alias(
                 file,
-                &["sig_net_gru3_recurrent", "cond_net_gru3_recurrent", "gru3_recurrent"],
+                &[
+                    "sig_net_gru3_recurrent",
+                    "cond_net_gru3_recurrent",
+                    "gru3_recurrent",
+                ],
                 128,
                 384,
             )?,
         )?;
         let glu1 = int8_linear_alias(
             file,
-            &["sig_net_gru1_glu_gate", "cond_net_gru1_glu_gate", "gru1_glu_gate"],
+            &[
+                "sig_net_gru1_glu_gate",
+                "cond_net_gru1_glu_gate",
+                "gru1_glu_gate",
+            ],
             160,
             160,
         )?;
         let glu2 = int8_linear_alias(
             file,
-            &["sig_net_gru2_glu_gate", "cond_net_gru2_glu_gate", "gru2_glu_gate"],
+            &[
+                "sig_net_gru2_glu_gate",
+                "cond_net_gru2_glu_gate",
+                "gru2_glu_gate",
+            ],
             128,
             128,
         )?;
         let glu3 = int8_linear_alias(
             file,
-            &["sig_net_gru3_glu_gate", "cond_net_gru3_glu_gate", "gru3_glu_gate"],
+            &[
+                "sig_net_gru3_glu_gate",
+                "cond_net_gru3_glu_gate",
+                "gru3_glu_gate",
+            ],
             128,
             128,
         )?;
@@ -1158,13 +1194,21 @@ impl Vocoder {
         )?;
         let skip_glu = int8_linear_alias(
             file,
-            &["sig_net_skip_glu_gate", "cond_net_skip_glu_gate", "skip_glu_gate"],
+            &[
+                "sig_net_skip_glu_gate",
+                "cond_net_skip_glu_gate",
+                "skip_glu_gate",
+            ],
             128,
             128,
         )?;
         let sig_dense_out = int8_linear_alias(
             file,
-            &["sig_net_sig_dense_out", "cond_net_sig_dense_out", "sig_dense_out"],
+            &[
+                "sig_net_sig_dense_out",
+                "cond_net_sig_dense_out",
+                "sig_dense_out",
+            ],
             128,
             40,
         )?;

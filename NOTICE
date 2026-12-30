@@ -1,14 +1,17 @@
 This product includes specifications and data derived from the Opus codec,
 https://opus-codec.org/.
 
-The decoder in this repository is an independent implementation written from
-the behavioural specifications in docs/spec/ under the MIT license (see
-LICENSE).
-
-The specifications describe the Opus codec defined in RFC 6716 and updated by
-RFC 8251, with the container mappings of RFC 7845 and RFC 8486, and the
+The decoder is an independent implementation written from the behavioural
+specifications in docs/spec/ under the MIT license (see LICENSE).  The
+specifications describe the Opus codec defined in RFC 6716 and updated by
+RFC 8251, the container mappings of RFC 7845 and RFC 8486, and the
 experimental QEXT, DRED and neural PLC extensions of the reference
 implementation (libopus).
+
+The numeric constant tables in src/silk/tables.rs, src/celt/tables.rs and
+src/dred_tables.rs are transcribed from docs/spec/silk/tables.json,
+docs/spec/celt/tables.json and docs/spec/dred-tables.json.  The conformance
+data under tests/data/ was generated with libopus.
 
 RFC 6716 is an IETF document published by the IETF Trust.  Its copyright notice:
 
@@ -35,12 +38,6 @@ RFC 6716 is an IETF document published by the IETF Trust.  Its copyright notice:
     that it is part of this RFC or any other IETF Document.
 
 RFC 8251, RFC 7845 and RFC 8486 are likewise documents of the IETF Trust.
-
-The numeric constant tables in src/silk/tables.rs, src/celt/tables.rs and
-src/dred_tables.rs are transcribed from the specification's JSON tables
-(docs/spec/silk/tables.json, docs/spec/celt/tables.json,
-docs/spec/dred-tables.json), whose values are the normative Opus constants of
-the codec.  The conformance data under tests/data/ was generated with libopus.
 
 libopus is Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
 Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
