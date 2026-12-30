@@ -296,10 +296,13 @@ Verdict: accurate and complete.  Checked against libopus 1.6.1-139
 ## Clean-room implementation run (findings)
 
 A clean-room Rust implementation was written from `docs/spec/` only (no
-libopus, no parent `src/`) under `cleanroom/`. It compiles and its tests pass,
-including the packet/range/extension corpora, all 12 test vectors (all
-20,075 final ranges), exact SILK PCM hashes and the QEXT stream (all 201 QEXT
-final ranges with `qext_short.ref`). It exposed these issues:
+libopus, no parent `src/`); it now lives in the git worktree
+`/home/lu_zero/Sources/opus-cleanroom` on the orphan branch `cleanroom`
+(tag `cleanroom-v0.1.0`).  It has 68 tests passing (69 with
+`OPUS_NEURAL_WEIGHTS`), including the packet/range/extension corpora, all 12
+test vectors (all 20,075 final ranges), exact SILK PCM hashes and the QEXT
+stream (all 201 QEXT final ranges with `qext_short.ref`).  It exposed these
+issues:
 
 ### 1. Family 2 has NO matrix (correction to my earlier report)
 
