@@ -10,12 +10,15 @@ The crate can be built as a C library with [cargo-c].  The ABI is declared in
 | --- | --- |
 | Single-stream decoder | `opus_rs_decoder_create/destroy`, `opus_rs_decode_float`, `opus_rs_decode` |
 | Loss concealment | `opus_rs_decode_loss_float`, `opus_rs_decode_loss` |
-| Decoder state | `opus_rs_decoder_set_ignore_extensions`, `opus_rs_decoder_last_range`, `opus_rs_decoder_reset` |
+| Decoder state | `opus_rs_decoder_set_ignore_extensions`, `opus_rs_decoder_last_range`, `opus_rs_decoder_reset`, `opus_rs_decoder_set_gain`, `opus_rs_decoder_get_gain` |
 | Multistream / projection | `opus_rs_multistream_decoder_create`, `..._create_projection`, `..._decode_float`, `..._decode`, `..._destroy` |
 | Header parsing | `opus_rs_head_parse` |
 
-`frame_size` is always a capacity in **samples per channel**.  Functions
-return samples per channel on success or a negative `OPUS_RS_*` code.
+`frame_size` is always a capacity in **samples per channel**, except in FEC
+mode (`fec != 0`), where it is the number of samples per channel to
+reconstruct (H), like the `frame_size` argument of `opus_decode()` with
+`decode_fec = 1`.  Functions return samples per channel on success or a
+negative `OPUS_RS_*` code.
 Handles are opaque and a decoder must not be used from two threads at once;
 independent decoders are independent.
 

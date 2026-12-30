@@ -66,13 +66,18 @@ OPUS_RS_EXPORT void opus_rs_decoder_destroy(OpusRsDecoder *dec);
  *
  * `pcm` must hold `frame_size * channels` values.  Returns samples per
  * channel or a negative OPUS_RS_* code.
+ *
+ * When `fec` is non-zero, `frame_size` is the number of samples per channel
+ * to reconstruct (H) from the in-band FEC data of this packet, like the
+ * `frame_size` argument of opus_decode() with `decode_fec = 1`.  It must be
+ * a positive multiple of 2.5 ms.
  */
 OPUS_RS_EXPORT int opus_rs_decode_float(OpusRsDecoder *dec,
                                         const uint8_t *data, size_t len,
                                         float *pcm, size_t frame_size,
                                         int fec);
 
-/** Decode one packet to interleaved i16 PCM. */
+/** Decode one packet to interleaved i16 PCM (same `fec` rules as above). */
 OPUS_RS_EXPORT int opus_rs_decode(OpusRsDecoder *dec, const uint8_t *data,
                                   size_t len, int16_t *pcm, size_t frame_size,
                                   int fec);
@@ -94,6 +99,16 @@ OPUS_RS_EXPORT uint32_t opus_rs_decoder_last_range(const OpusRsDecoder *dec);
 
 /** Reset the decoder state. */
 OPUS_RS_EXPORT void opus_rs_decoder_reset(OpusRsDecoder *dec);
+
+/**
+ * Set the output gain in Q7.8 dB (OPUS_SET_GAIN), -32768..=32767.
+ * Returns OPUS_RS_OK or OPUS_RS_BAD_ARG.
+ */
+OPUS_RS_EXPORT int opus_rs_decoder_set_gain(OpusRsDecoder *dec, int32_t gain);
+
+/** Get the output gain in Q7.8 dB. */
+OPUS_RS_EXPORT int opus_rs_decoder_get_gain(const OpusRsDecoder *dec,
+                                           int32_t *gain);
 
 /**
  * Create a multistream/projection decoder from OpusHead extradata.

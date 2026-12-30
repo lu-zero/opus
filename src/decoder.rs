@@ -86,6 +86,10 @@ pub struct OpusDecoder {
     softclip_mem: [f32; 2],
     /// Deep-PLC engine for DRED audio recovery, once a model is loaded.
     dred_plc: Option<DredPlc>,
+    /// Output gain in Q7.8 dB (`OPUS_SET_GAIN`).
+    gain: i32,
+    /// Samples per channel of the last decoded packet's frames (F).
+    last_frame_samples: usize,
 }
 
 impl OpusDecoder {
@@ -123,6 +127,8 @@ impl OpusDecoder {
             ignore_extensions: false,
             softclip_mem: [0.0; 2],
             dred_plc: None,
+            gain: 0,
+            last_frame_samples: sample_rate as usize / 400,
         })
     }
 
@@ -157,6 +163,32 @@ impl OpusDecoder {
         self.ignore_extensions
     }
 
+    /// Set the output gain in Q7.8 dB (`OPUS_SET_GAIN`), -32768..=32767.
+    ///
+    /// The output is multiplied by `2^(6.48814081e-4 * gain)`, which is
+    /// about `10^(gain / 5120)`.  The gain is kept across [`reset`](Self::reset).
+    pub fn set_gain(&mut self, gain: i32) -> Result<()> {
+        if !(-32768..=32767).contains(&gain) {
+            return Err(Error::InvalidConfig);
+        }
+        self.gain = gain;
+        Ok(())
+    }
+
+    /// The output gain in Q7.8 dB.
+    pub fn gain(&self) -> i32 {
+        self.gain
+    }
+
+    /// Samples per channel per frame of the last decoded packet (F).
+    ///
+    /// This is the per-frame duration, not the total packet duration.  It is
+    /// `sample_rate / 400` (2.5 ms) before any packet is decoded and after
+    /// [`reset`](Self::reset).
+    pub fn last_frame_samples(&self) -> usize {
+        self.last_frame_samples
+    }
+
     /// Load the DRED audio-recovery model.
     ///
     /// This enables deep-PLC concealment: decoded SILK/CELT history primes the
@@ -186,16 +218,28 @@ impl OpusDecoder {
     /// `packet.duration_48k() * channels` samples (scaled for lower output
     /// rates).  Returns the number of samples per channel written.
     ///
-    /// `fec` decodes the in-band recovery data of this packet, used to
-    /// reconstruct the previous (lost) packet.
+    /// When `fec` is true, `out.len() / channels` is the number of samples per
+    /// channel to reconstruct (H) from the in-band recovery data of this
+    /// packet, like the `frame_size` argument of `opus_decode()` with
+    /// `decode_fec = 1`.  H must be a positive multiple of 2.5 ms at the
+    /// output rate and exactly H samples per channel are written and returned.
+    /// Without FEC data the request is concealed, and the packet has no
+    /// effect.
     pub fn decode_float(&mut self, data: &[u8], out: &mut [f32], fec: bool) -> Result<usize> {
-        self.decode_float_inner(data, out, fec, false)
+        let result = self.decode_float_inner(data, out, fec, false);
+        // opus_decode_float() passes soft_clip = 0: a good packet clears the
+        // soft-clipping memory, losses and FEC leave it unchanged.
+        if result.is_ok() && !fec {
+            self.softclip_mem = [0.0; 2];
+        }
+        result
     }
 
     /// Decode a self-delimited packet (Appendix B framing).
     ///
     /// Returns the number of samples per channel and the bytes consumed
-    /// from `data`.
+    /// from `data`.  The `fec` rules are the same as for
+    /// [`decode_float`](Self::decode_float).
     pub fn decode_float_self_delimited(
         &mut self,
         data: &[u8],
@@ -203,7 +247,11 @@ impl OpusDecoder {
         fec: bool,
     ) -> Result<(usize, usize)> {
         let consumed = Packet::parse_self_delimited(data)?.1;
-        let samples = self.decode_float_inner(data, out, fec, true)?;
+        let result = self.decode_float_inner(data, out, fec, true);
+        if result.is_ok() && !fec {
+            self.softclip_mem = [0.0; 2];
+        }
+        let samples = result?;
         Ok((samples, consumed))
     }
 
@@ -223,6 +271,13 @@ impl OpusDecoder {
         // layer writes at the API rate (one sample out of `downsample`).
         let downsample = 48000 / self.sample_rate as usize;
         let packet = Packet::parse_with(data, self_delimited)?;
+
+        // FEC recovers the previous packet from the in-band data of this one:
+        // SILK LBRR frames and/or CELT concealment, like libopus.
+        if fec {
+            return self.decode_fec_float(&packet, out);
+        }
+
         let samples = packet.duration_48k() / downsample;
         let needed = samples * self.channels;
         if out.len() < needed {
@@ -232,28 +287,7 @@ impl OpusDecoder {
         self.pcm.resize(needed, 0.0);
 
         self.configure(&packet);
-
-        // FEC recovers the previous packet from the in-band data of this one:
-        // SILK LBRR frames and/or CELT concealment, exactly like libopus.
-        if fec {
-            let frame_len = packet.frame_duration().samples_48k() / downsample * self.channels;
-            let duration = packet.frame_duration();
-            let mut offset = 0;
-            for frame in packet.frames() {
-                let mut rd = RangeDecoder::new(frame);
-                let dst = &mut out[offset..offset + frame_len];
-                if packet.mode() != Mode::CELT {
-                    self.silk
-                        .decode_frame_fec_with_dred(&mut rd, dst, self.dred_plc.as_mut())?;
-                }
-                if packet.mode() != Mode::SILK {
-                    self.celt
-                        .conceal_with_dred(dst, duration, self.dred_plc.as_mut())?;
-                }
-                offset += frame_len;
-            }
-            return Ok(samples);
-        }
+        self.last_frame_samples = packet.frame_duration().samples_48k() / downsample;
 
         let frame_samples = packet.frame_duration().samples_48k() / downsample;
         let frame_len = frame_samples * self.channels;
@@ -288,29 +322,26 @@ impl OpusDecoder {
             };
 
             // A frame of 0 or 1 byte is DTX or a dropped frame: libopus runs
-            // PLC for it instead of decoding it.
+            // PLC for it in the previous mode instead of decoding it.
             if frame.len() <= 1 {
-                self.frame_buf.iter_mut().for_each(|v| *v = 0.0);
-                match mode {
-                    Mode::CELT => {
-                        self.celt.conceal_with_dred(
-                            &mut self.frame_buf,
-                            packet.frame_duration(),
-                            self.dred_plc.as_mut(),
-                        )?;
-                    }
-                    _ => {
-                        self.silk.conceal_with_dred(
-                            &mut self.frame_buf,
-                            frame_samples,
-                            self.dred_plc.as_mut(),
-                        )?;
-                    }
+                let conceal_mode = if self.prev.redundancy {
+                    Some(Mode::CELT)
+                } else {
+                    self.prev.mode
+                };
+                let mut buf = core::mem::take(&mut self.frame_buf);
+                buf.iter_mut().for_each(|v| *v = 0.0);
+                if let Some(conceal_mode) = conceal_mode {
+                    self.conceal_mode(conceal_mode, &mut buf, frame_samples)?;
                 }
+                apply_gain(self.gain, &mut buf[..frame_len]);
                 let n = frame_len.min(self.pcm.len() - offset);
-                self.pcm[offset..offset + n].copy_from_slice(&self.frame_buf[..n]);
+                self.pcm[offset..offset + n].copy_from_slice(&buf[..n]);
+                self.frame_buf = buf;
                 offset += frame_len;
-                self.prev.mode = Some(mode);
+                if let Some(conceal_mode) = conceal_mode {
+                    self.prev.mode = Some(conceal_mode);
+                }
                 self.prev.redundancy = false;
                 self.last_range = 0;
                 continue;
@@ -320,6 +351,12 @@ impl OpusDecoder {
             self.frame_buf.iter_mut().for_each(|v| *v = 0.0);
 
             if mode != Mode::CELT {
+                // The reference resets SILK when the previous frame was
+                // CELT-only: `if (st->prev_mode==MODE_CELT_ONLY)
+                // silk_ResetDecoder(silk_dec);`
+                if self.prev.mode == Some(Mode::CELT) {
+                    self.silk.flush();
+                }
                 // Writes interleaved output at the API rate.
                 self.silk.decode_frame_with_dred(
                     &mut rd,
@@ -360,9 +397,10 @@ impl OpusDecoder {
 
             // Mode transitions without redundancy are cross-faded using a
             // short PLC frame of the previous mode (opus_decode_frame's
-            // `transition` path).
+            // `transition` path).  It must run before the main CELT decode
+            // because CELT concealment updates the decoder state.
             let transition = self.prev.needs_transition(mode, has_redundancy);
-            if transition && mode == Mode::CELT {
+            if transition {
                 let n = f5.min(frame_samples);
                 let mut buf = core::mem::take(&mut self.transition);
                 buf.iter_mut().for_each(|v| *v = 0.0);
@@ -397,15 +435,6 @@ impl OpusDecoder {
                         0..end_band,
                     );
                 }
-            }
-
-            if transition && mode != Mode::CELT {
-                let n = f5.min(frame_samples);
-                let mut buf = core::mem::take(&mut self.transition);
-                buf.iter_mut().for_each(|v| *v = 0.0);
-                let result = self.plc_frame(&mut buf, n);
-                self.transition = buf;
-                result?;
             }
 
             // 5 ms redundant frame for SILK->CELT transitions.
@@ -472,6 +501,7 @@ impl OpusDecoder {
                 }
             }
 
+            apply_gain(self.gain, &mut self.frame_buf[..frame_len]);
             self.last_range = rd.range();
             if frame.len() <= 1 {
                 self.last_range = 0;
@@ -495,17 +525,24 @@ impl OpusDecoder {
 
     /// Decode a packet into signed 16-bit PCM.
     ///
-    /// See [`decode_float`](Self::decode_float) for the buffer requirements.
+    /// See [`decode_float`](Self::decode_float) for the buffer requirements
+    /// and the `fec` rules.  Soft clipping is applied only to good packets
+    /// (`fec` false); it is skipped for losses and FEC and its memory is left
+    /// unchanged by them.
     pub fn decode(&mut self, data: &[u8], out: &mut [i16], fec: bool) -> Result<usize> {
         let mut buf = core::mem::take(&mut self.scratch);
         buf.clear();
         buf.resize(out.len(), 0.0);
-        let result = self.decode_float(data, &mut buf, fec);
+        let result = self.decode_float_inner(data, &mut buf, fec, false);
         if let Ok(samples) = result {
             let n = samples * self.channels;
-            crate::softclip::soft_clip(&mut buf[..n], self.channels, &mut self.softclip_mem);
+            // Soft clipping applies only to good packets: losses and FEC
+            // skip it and leave its memory unchanged.
+            if !fec {
+                crate::softclip::soft_clip(&mut buf[..n], self.channels, &mut self.softclip_mem);
+            }
             for (o, v) in out[..n].iter_mut().zip(buf[..n].iter()) {
-                *o = (v.clamp(-1.0, 1.0) * 32768.0).round() as i16;
+                *o = (v.clamp(-1.0, 1.0) * 32768.0).round_ties_even() as i16;
             }
         }
         self.scratch = buf;
@@ -524,16 +561,22 @@ impl OpusDecoder {
         let mut buf = core::mem::take(&mut self.scratch);
         buf.clear();
         buf.resize(out.len(), 0.0);
-        let result = self.decode_float_self_delimited(data, &mut buf, fec);
-        if let Ok((samples, _)) = result {
+        let consumed = match Packet::parse_self_delimited(data) {
+            Ok((_, consumed)) => consumed,
+            Err(e) => return Err(e),
+        };
+        let result = self.decode_float_inner(data, &mut buf, fec, true);
+        if let Ok(samples) = result {
             let n = samples * self.channels;
-            crate::softclip::soft_clip(&mut buf[..n], self.channels, &mut self.softclip_mem);
+            if !fec {
+                crate::softclip::soft_clip(&mut buf[..n], self.channels, &mut self.softclip_mem);
+            }
             for (o, v) in out[..n].iter_mut().zip(buf[..n].iter()) {
-                *o = (v.clamp(-1.0, 1.0) * 32768.0).round() as i16;
+                *o = (v.clamp(-1.0, 1.0) * 32768.0).round_ties_even() as i16;
             }
         }
         self.scratch = buf;
-        result
+        result.map(|samples| (samples, consumed))
     }
 
     /// Conceal a lost packet into floating point PCM.
@@ -541,6 +584,10 @@ impl OpusDecoder {
     /// `samples` is the requested number of samples per channel at the
     /// decoder's output rate; `out` must hold `samples * channels` values.
     pub fn decode_loss_float(&mut self, out: &mut [f32], samples: usize) -> Result<usize> {
+        let u = self.sample_rate as usize / 400;
+        if samples == 0 || samples % u != 0 {
+            return Err(Error::InvalidConfig);
+        }
         // A plain loss decode starts a new reference decode call: drop any
         // queued DRED features (`lpcnet_plc_fec_clear()`).
         if let Some(plc) = self.dred_plc.as_mut() {
@@ -568,9 +615,14 @@ impl OpusDecoder {
         samples: usize,
     ) -> Result<usize> {
         let sample_rate = self.sample_rate as usize;
-        let downsample = 48000 / sample_rate;
-        let call_samples = samples.min(MAX_FRAME_SAMPLES / downsample);
-        if out.len() < call_samples * self.channels || self.dred_plc.is_none() {
+        let u = sample_rate / 400;
+        if samples == 0 || samples % u != 0 {
+            return Err(Error::InvalidConfig);
+        }
+        if out.len() < samples * self.channels {
+            return Err(Error::BufferTooSmall);
+        }
+        if self.dred_plc.is_none() {
             return Err(Error::InvalidConfig);
         }
         let features = crate::dred::synthesize_features(payload)?;
@@ -587,24 +639,25 @@ impl OpusDecoder {
         self.conceal_float(out, samples)
     }
 
-    /// Run the concealment path selected by the last decoded mode, with the
-    /// DRED features already queued.
-    fn conceal_float(&mut self, out: &mut [f32], samples: usize) -> Result<usize> {
-        let downsample = 48000 / self.sample_rate as usize;
-        let samples = samples.min(MAX_FRAME_SAMPLES / downsample);
-        if out.len() < samples * self.channels {
-            return Err(Error::BufferTooSmall);
-        }
-        // The reference conceals in the last used mode, or in CELT when the
-        // last packet ended with CELT redundancy
-        // (`st->prev_redundancy ? MODE_CELT_ONLY : st->prev_mode`).
-        let mode = if self.prev.redundancy {
+    /// Mode used for concealment: CELT when the last frame ended with CELT
+    /// redundancy, otherwise the previous frame's mode
+    /// (`st->prev_redundancy ? MODE_CELT_ONLY : st->prev_mode`).
+    fn conceal_mode_choice(&self) -> Option<Mode> {
+        if self.prev.redundancy {
             Some(Mode::CELT)
         } else {
-            self.prev.mode.or(self.mode)
-        };
+            self.prev.mode
+        }
+    }
+
+    /// Conceal `samples` samples per channel in `mode`.
+    ///
+    /// CELT overwrites the output, SILK writes it and hybrid writes SILK then
+    /// adds CELT.  Does not apply the gain or update `prev`.
+    fn conceal_mode(&mut self, mode: Mode, out: &mut [f32], samples: usize) -> Result<usize> {
+        let downsample = 48000 / self.sample_rate as usize;
         match mode {
-            Some(Mode::CELT) => {
+            Mode::CELT => {
                 // The CELT PLC runs at 48 kHz internally; `conceal_samples`
                 // does the reference's rounding to 2.5/5/10/20 ms chunks.
                 self.celt.conceal_samples_with_dred(
@@ -613,23 +666,129 @@ impl OpusDecoder {
                     self.dred_plc.as_mut(),
                 )
             }
-            Some(Mode::HYBRID) => {
+            Mode::HYBRID => {
                 // Hybrid losses run the SILK PLC and then let CELT accumulate
-                // its high band on top, like opus_decode_frame().
-                let n = self
-                    .silk
-                    .conceal_with_dred(out, samples, self.dred_plc.as_mut())?;
+                // its high band on top, like opus_decode_frame().  Unlike
+                // SILK-only mode, a 5..10 ms request is shortened to 5 ms at
+                // the Opus layer (`mode != MODE_SILK_ONLY`), and SILK then
+                // runs a whole 10 ms frame per piece.
+                let channels = self.channels;
+                let f5 = self.sample_rate as usize / 200;
+                let f10 = self.sample_rate as usize / 100;
+                let f20 = self.sample_rate as usize / 50;
+                let mut done = 0usize;
+                while done < samples {
+                    let remaining = samples - done;
+                    let mut take = remaining.min(f20);
+                    if take > f10 && take < f20 {
+                        take = f10;
+                    } else if take > f5 && take < f10 {
+                        take = f5;
+                    }
+                    let start = done * channels;
+                    let end = (done + take) * channels;
+                    self.silk.conceal_with_dred(
+                        &mut out[start..end],
+                        take,
+                        self.dred_plc.as_mut(),
+                    )?;
+                    done += take;
+                }
                 self.celt.conceal_samples_with_dred(
                     out,
                     samples * downsample,
                     self.dred_plc.as_mut(),
                 )?;
-                Ok(n)
+                Ok(samples)
             }
-            _ => self
+            Mode::SILK => self
                 .silk
                 .conceal_with_dred(out, samples, self.dred_plc.as_mut()),
         }
+    }
+
+    /// Run the concealment path selected by the last decoded mode, with the
+    /// DRED features already queued.
+    fn conceal_float(&mut self, out: &mut [f32], samples: usize) -> Result<usize> {
+        if out.len() < samples * self.channels {
+            return Err(Error::BufferTooSmall);
+        }
+        let mode = match self.conceal_mode_choice() {
+            Some(mode) => mode,
+            None => {
+                // No packet decoded yet: zeros, no state change.
+                for v in out[..samples * self.channels].iter_mut() {
+                    *v = 0.0;
+                }
+                return Ok(samples);
+            }
+        };
+        let n = self.conceal_mode(mode, out, samples)?;
+        apply_gain(self.gain, &mut out[..n * self.channels]);
+        self.last_range = 0;
+        self.prev.mode = Some(mode);
+        self.prev.redundancy = false;
+        Ok(n)
+    }
+
+    /// Decode the in-band FEC of `packet`, mirroring opus_decode(..., H,
+    /// decode_fec = 1) in libopus.
+    ///
+    /// `out.len() / channels` is H, the number of samples per channel to
+    /// reconstruct.  It must be a positive multiple of 2.5 ms.
+    fn decode_fec_float(&mut self, packet: &Packet, out: &mut [f32]) -> Result<usize> {
+        let channels = self.channels;
+        if out.len() % channels != 0 {
+            return Err(Error::InvalidConfig);
+        }
+        let h = out.len() / channels;
+        let u = self.sample_rate as usize / 400;
+        if h == 0 || h % u != 0 {
+            return Err(Error::InvalidConfig);
+        }
+        let downsample = 48000 / self.sample_rate as usize;
+        let packet_frame_samples = packet.frame_duration().samples_48k() / downsample;
+
+        // No FEC can be used: conceal the whole request, leaving the packet
+        // without effect (the reference tests the mode of the last packet).
+        if h < packet_frame_samples || packet.mode() == Mode::CELT || self.mode == Some(Mode::CELT)
+        {
+            return self.conceal_float(out, h);
+        }
+
+        // Conceal everything before the last packet-sized part.
+        if h > packet_frame_samples {
+            let prefix = h - packet_frame_samples;
+            self.conceal_float(&mut out[..prefix * channels], prefix)?;
+        }
+
+        // Store the packet configuration and decode its first frame as FEC.
+        self.configure(packet);
+        self.last_frame_samples = packet_frame_samples;
+
+        let frame = packet.frames().first().copied().unwrap_or(&[]);
+        let dst = &mut out[(h - packet_frame_samples) * channels..h * channels];
+        if frame.len() <= 1 {
+            // A first frame of 0 or 1 bytes is concealed (reference behaviour).
+            self.conceal_float(dst, packet_frame_samples)?;
+        } else {
+            let mut rd = RangeDecoder::new(frame);
+            if packet.mode() != Mode::CELT {
+                self.silk
+                    .decode_frame_fec_with_dred(&mut rd, dst, self.dred_plc.as_mut())?;
+            }
+            if packet.mode() != Mode::SILK {
+                self.celt.conceal_with_dred(
+                    dst,
+                    packet.frame_duration(),
+                    self.dred_plc.as_mut(),
+                )?;
+            }
+            apply_gain(self.gain, dst);
+            self.prev.mode = Some(packet.mode());
+            self.prev.redundancy = false;
+        }
+        Ok(h)
     }
 
     /// Parse the redundant-CELT header that follows the SILK payload.
@@ -682,38 +841,48 @@ impl OpusDecoder {
             self.prev.mode.ok_or(Error::InvalidConfig)?
         };
         let downsample = 48000 / self.sample_rate as usize;
+        let duration = duration_from_samples(samples * downsample)?;
         match mode {
             Mode::CELT => {
-                let duration = duration_from_samples(samples * downsample)?;
-                self.celt
-                    .conceal_with_dred(out, duration, self.dred_plc.as_mut())?;
+                // The previous frame was CELT-only: start band 0, end band of
+                // that frame.
+                self.celt.conceal_samples_in_band(
+                    out,
+                    samples * downsample,
+                    self.dred_plc.as_mut(),
+                    0..self.prev.end_band,
+                )?;
             }
-            _ => {
+            Mode::HYBRID => {
+                // SILK conceals the low band and CELT adds the high band from
+                // start band 17, like a hybrid loss.
                 self.silk
                     .conceal_with_dred(out, samples, self.dred_plc.as_mut())?;
-                // For hybrid -> SILK transitions, let the CELT MDCT do a
-                // fade-out by decoding a silence frame.
-                if self.prev.mode == Some(Mode::HYBRID) {
-                    let silence = [0xffu8, 0xff];
-                    let mut rd = RangeDecoder::new(&silence);
-                    self.celt.decode(
-                        &mut rd,
-                        out,
-                        FrameDuration::VeryShort,
-                        0..self.prev.end_band,
-                    );
-                }
+                self.celt.conceal_samples_in_band(
+                    out,
+                    samples * downsample,
+                    self.dred_plc.as_mut(),
+                    17..self.prev.end_band,
+                )?;
+            }
+            Mode::SILK => {
+                self.silk
+                    .conceal_with_dred(out, samples, self.dred_plc.as_mut())?;
             }
         }
+        // The reference transition call is a full decode call, so the
+        // concealed samples already get the output gain; the enclosing frame
+        // applies it again when it mixes them in.
+        apply_gain(self.gain, &mut out[..samples * self.channels]);
         // The reference PLC call clears the redundancy flag.
         self.prev.redundancy = false;
+        let _ = duration;
         Ok(())
     }
 
     /// Conceal a lost packet into signed 16-bit PCM.
     pub fn decode_loss(&mut self, out: &mut [i16]) -> Result<usize> {
-        let downsample = 48000 / self.sample_rate as usize;
-        let samples = (out.len() / self.channels).min(MAX_FRAME_SAMPLES / downsample);
+        let samples = out.len() / self.channels;
         let mut buf = core::mem::take(&mut self.scratch);
         buf.clear();
         buf.resize(samples * self.channels, 0.0);
@@ -723,7 +892,7 @@ impl OpusDecoder {
                 .iter_mut()
                 .zip(buf[..n * self.channels].iter())
             {
-                *o = (v.clamp(-1.0, 1.0) * 32768.0).round() as i16;
+                *o = (v.clamp(-1.0, 1.0) * 32768.0).round_ties_even() as i16;
             }
         }
         self.scratch = buf;
@@ -741,6 +910,9 @@ impl OpusDecoder {
     /// Reset the decoder state.
     pub fn reset(&mut self) {
         self.mode = None;
+        self.prev = PreviousFrame::new();
+        self.last_range = 0;
+        self.last_frame_samples = self.sample_rate as usize / 400;
         self.softclip_mem = [0.0; 2];
         self.silk.flush();
         self.celt.reset();
@@ -781,6 +953,20 @@ fn find_extension<'a>(
                 }
             }
             _ => return None,
+        }
+    }
+}
+
+/// Multiply `buf` by the linear output gain for a Q7.8 dB gain.
+///
+/// This is `celt_exp2(MULT16_16_P15(6.48814081e-4f, decode_gain))` in the
+/// float reference.
+fn apply_gain(gain: i32, buf: &mut [f32]) {
+    if gain != 0 {
+        let x = 6.48814081e-4f32 * gain as f32;
+        let linear = (0.6931471805599453094f64 * x as f64).exp() as f32;
+        for v in buf.iter_mut() {
+            *v *= linear;
         }
     }
 }
@@ -1031,7 +1217,11 @@ mod tests {
             let n = match action {
                 1 => dec.decode_loss_float(&mut pcm, last_samples).unwrap(),
                 2 => {
-                    let n = dec.decode_float(packet, &mut pcm, true).unwrap();
+                    let p = Packet::parse(packet).unwrap();
+                    let h = p.duration_48k() / (48000 / rate as usize);
+                    let n = dec
+                        .decode_float(packet, &mut pcm[..h * channels], true)
+                        .unwrap();
                     last_samples = n;
                     n
                 }
@@ -1077,6 +1267,228 @@ mod tests {
             dec.decode_float(&[], &mut out, false).unwrap_err(),
             Error::InvalidPacket
         );
+    }
+
+    /// First packet of testvector02: SILK NB, 60 ms, mono in a stereo decoder.
+    const SILK_PACKET: [u8; 30] = [
+        24, 0, 117, 35, 193, 30, 132, 212, 10, 126, 208, 7, 81, 52, 218, 159, 252, 5, 41, 239, 159,
+        65, 1, 87, 181, 124, 31, 132, 62, 64,
+    ];
+    /// A CELT-only packet (testvector07 packet 3984): NB, stereo, 2.5 ms.
+    const CELT_PACKET: [u8; 12] = [
+        0x84, 0x26, 0x9b, 0x38, 0x6c, 0x9c, 0xff, 0x4e, 0x6f, 0x4c, 0xfd, 0x29,
+    ];
+
+    #[test]
+    fn gain_is_validated_and_applied() {
+        let mut dec = OpusDecoder::new(48000, 2).unwrap();
+        assert_eq!(dec.gain(), 0);
+        assert_eq!(dec.set_gain(-32769).unwrap_err(), Error::InvalidConfig);
+        assert_eq!(dec.set_gain(32768).unwrap_err(), Error::InvalidConfig);
+        assert_eq!(dec.gain(), 0);
+
+        let mut plain = OpusDecoder::new(48000, 2).unwrap();
+        let mut gained = OpusDecoder::new(48000, 2).unwrap();
+        gained.set_gain(256).unwrap();
+
+        let mut a = vec![0f32; 5760 * 2];
+        let mut b = vec![0f32; 5760 * 2];
+        assert_eq!(gained.last_frame_samples(), 120);
+        let n = plain.decode_float(&SILK_PACKET, &mut a, false).unwrap();
+        let m = gained.decode_float(&SILK_PACKET, &mut b, false).unwrap();
+        assert_eq!(n, m);
+        assert_eq!(gained.last_frame_samples(), 2880);
+        let expected = (0.6931471805599453094f64 * (6.48814081e-4 * 256.0)).exp() as f32;
+        for (x, y) in a[..n * 2].iter().zip(b[..n * 2].iter()) {
+            assert!((y - x * expected).abs() <= 1e-6, "{y} vs {}", x * expected);
+        }
+
+        // Concealment gets the gain too.
+        let n = plain.decode_loss_float(&mut a, 960).unwrap();
+        let m = gained.decode_loss_float(&mut b, 960).unwrap();
+        assert_eq!(n, m);
+        for (x, y) in a[..n * 2].iter().zip(b[..n * 2].iter()) {
+            assert!((y - x * expected).abs() <= 1e-6);
+        }
+
+        // The gain survives a reset.
+        gained.reset();
+        assert_eq!(gained.gain(), 256);
+    }
+
+    #[test]
+    fn softclip_memory_rules() {
+        let mut pcm = vec![0f32; 5760 * 2];
+        let mut out = vec![0i16; 2880 * 2];
+        let mut dec = OpusDecoder::new(48000, 2).unwrap();
+
+        // A good float decode clears the memory.
+        dec.softclip_mem = [0.25, -0.5];
+        dec.decode_float(&SILK_PACKET, &mut pcm, false).unwrap();
+        assert_eq!(dec.softclip_mem, [0.0, 0.0]);
+
+        // Losses and FEC leave it unchanged, in float and 16-bit.
+        dec.softclip_mem = [0.25, -0.5];
+        dec.decode_loss_float(&mut pcm, 960).unwrap();
+        assert_eq!(dec.softclip_mem, [0.25, -0.5]);
+
+        dec.softclip_mem = [0.25, -0.5];
+        dec.decode_float(&SILK_PACKET, &mut pcm[..2880 * 2], true)
+            .unwrap();
+        assert_eq!(dec.softclip_mem, [0.25, -0.5]);
+
+        dec.softclip_mem = [0.25, -0.5];
+        dec.decode(&SILK_PACKET, &mut out, true).unwrap();
+        assert_eq!(dec.softclip_mem, [0.25, -0.5]);
+
+        dec.softclip_mem = [0.25, -0.5];
+        dec.decode_loss(&mut out[..960 * 2]).unwrap();
+        assert_eq!(dec.softclip_mem, [0.25, -0.5]);
+
+        // A good 16-bit decode runs soft clipping; with this quiet packet no
+        // sample needs clipping, so the memory ends at zero.
+        dec.softclip_mem = [0.25, -0.5];
+        dec.decode(&SILK_PACKET, &mut out, false).unwrap();
+        assert_eq!(dec.softclip_mem, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn loss_length_is_validated_and_clears_range() {
+        let mut dec = OpusDecoder::new(48000, 2).unwrap();
+        let mut out = vec![0f32; 5760 * 2];
+        assert_eq!(
+            dec.decode_loss_float(&mut out, 0).unwrap_err(),
+            Error::InvalidConfig
+        );
+        // Not a multiple of 2.5 ms.
+        assert_eq!(
+            dec.decode_loss_float(&mut out, 100).unwrap_err(),
+            Error::InvalidConfig
+        );
+
+        // Before any packet: silence, no state change.
+        let n = dec.decode_loss_float(&mut out, 960).unwrap();
+        assert_eq!(n, 960);
+        assert!(out[..n * 2].iter().all(|v| *v == 0.0));
+
+        dec.decode_float(&SILK_PACKET, &mut out, false).unwrap();
+        assert_ne!(dec.last_range(), 0);
+        let n = dec.decode_loss_float(&mut out, 960).unwrap();
+        assert_eq!(n, 960);
+        assert_eq!(dec.last_range(), 0, "loss clears the final range");
+
+        // Requests longer than 120 ms are allowed.
+        let mut long = vec![0f32; 6000 * 2];
+        let n = dec.decode_loss_float(&mut long, 6000).unwrap();
+        assert_eq!(n, 6000);
+        assert!(long[..n * 2].iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn silk_conceal_shorter_than_10ms_uses_a_10ms_frame() {
+        let mut a = OpusDecoder::new(48000, 2).unwrap();
+        let mut b = OpusDecoder::new(48000, 2).unwrap();
+        let mut buf = vec![0f32; 5760 * 2];
+        a.decode_float(&SILK_PACKET, &mut buf, false).unwrap();
+        b.decode_float(&SILK_PACKET, &mut buf, false).unwrap();
+
+        // 7.5 ms: SILK runs a whole 10 ms frame and keeps the first 7.5 ms.
+        let mut short = vec![0f32; 360 * 2];
+        let mut ten = vec![0f32; 480 * 2];
+        assert_eq!(a.decode_loss_float(&mut short, 360).unwrap(), 360);
+        assert_eq!(b.decode_loss_float(&mut ten, 480).unwrap(), 480);
+        assert_eq!(&short[..], &ten[..360 * 2]);
+        assert!(short.iter().any(|v| *v != 0.0));
+    }
+
+    #[test]
+    fn fec_falls_back_to_concealment() {
+        // After a CELT-only packet, FEC on a SILK packet is not used: the
+        // reference runs plain concealment for H samples.
+        let mut a = OpusDecoder::new(48000, 2).unwrap();
+        let mut b = OpusDecoder::new(48000, 2).unwrap();
+        let mut buf = vec![0f32; 5760 * 2];
+        a.decode_float(&CELT_PACKET, &mut buf, false).unwrap();
+        b.decode_float(&CELT_PACKET, &mut buf, false).unwrap();
+
+        let mut fec_out = vec![0f32; 960 * 2];
+        let mut loss_out = vec![0f32; 960 * 2];
+        let n = a.decode_float(&SILK_PACKET, &mut fec_out, true).unwrap();
+        assert_eq!(n, 960);
+        let m = b.decode_loss_float(&mut loss_out, 960).unwrap();
+        assert_eq!(m, 960);
+        assert_eq!(fec_out, loss_out);
+
+        // H smaller than the packet frame duration also falls back.
+        let mut a = OpusDecoder::new(48000, 2).unwrap();
+        let mut b = OpusDecoder::new(48000, 2).unwrap();
+        a.decode_float(&SILK_PACKET, &mut buf, false).unwrap();
+        b.decode_float(&SILK_PACKET, &mut buf, false).unwrap();
+        let mut fec_out = vec![0f32; 480 * 2];
+        let mut loss_out = vec![0f32; 480 * 2];
+        assert_eq!(
+            a.decode_float(&SILK_PACKET, &mut fec_out, true).unwrap(),
+            480
+        );
+        assert_eq!(b.decode_loss_float(&mut loss_out, 480).unwrap(), 480);
+        assert_eq!(fec_out, loss_out);
+    }
+
+    #[test]
+    fn fec_longer_than_the_packet_conceals_the_prefix() {
+        // H = 80 ms with a 60 ms SILK packet: 20 ms of concealment first,
+        // then the FEC for the last 60 ms.
+        let mut a = OpusDecoder::new(48000, 2).unwrap();
+        let mut b = OpusDecoder::new(48000, 2).unwrap();
+        let mut buf = vec![0f32; 5760 * 2];
+        a.decode_float(&SILK_PACKET, &mut buf, false).unwrap();
+        b.decode_float(&SILK_PACKET, &mut buf, false).unwrap();
+
+        let mut combined = vec![0f32; 3840 * 2];
+        let mut split = vec![0f32; 3840 * 2];
+        assert_eq!(
+            a.decode_float(&SILK_PACKET, &mut combined, true).unwrap(),
+            3840
+        );
+        assert_eq!(
+            b.decode_loss_float(&mut split[..960 * 2], 960).unwrap(),
+            960
+        );
+        assert_eq!(
+            b.decode_float(&SILK_PACKET, &mut split[960 * 2..], true)
+                .unwrap(),
+            2880
+        );
+        assert_eq!(&combined[..], &split[..]);
+    }
+
+    #[test]
+    fn celt_to_silk_resets_silk() {
+        // Decoding SILK, then CELT, then SILK must give the same result as
+        // decoding the first SILK and the last SILK with a reset in between
+        // (the reference resets SILK when prev_mode was CELT-only).
+        let mut a = OpusDecoder::new(48000, 2).unwrap();
+        let mut b = OpusDecoder::new(48000, 2).unwrap();
+        let mut buf = vec![0f32; 5760 * 2];
+        for dec in [&mut a, &mut b] {
+            dec.decode_float(&SILK_PACKET, &mut buf, false).unwrap();
+        }
+        a.decode_float(&CELT_PACKET, &mut buf, false).unwrap();
+        a.decode_float(&SILK_PACKET, &mut buf, false).unwrap();
+        b.reset();
+        b.decode_float(&SILK_PACKET, &mut buf, false).unwrap();
+        let mut out_a = vec![0f32; 2880 * 2];
+        let mut out_b = vec![0f32; 2880 * 2];
+        let n = a.decode_float(&SILK_PACKET, &mut out_a, false).unwrap();
+        let m = b.decode_float(&SILK_PACKET, &mut out_b, false).unwrap();
+        assert_eq!(n, m);
+        // After the reset the SILK decoder starts fresh in both, but CELT
+        // state differs (a has a CST transition fade); compare the SILK layer
+        // by decoding one more SILK frame after the transition.
+        let n = a.decode_float(&SILK_PACKET, &mut out_a, false).unwrap();
+        let m = b.decode_float(&SILK_PACKET, &mut out_b, false).unwrap();
+        assert_eq!(n, m);
+        assert_eq!(&out_a[..n * 2], &out_b[..n * 2]);
     }
 
     #[test]

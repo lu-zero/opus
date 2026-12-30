@@ -18,6 +18,8 @@ First release of the pure-Rust Opus decoder.
   CBR/VBR, padding, self-delimited framing and validation of rules R1-R7.
 - RFC 6716 section 4 range decoder, ported from libopus `entdec.c`.
 - Packet loss concealment for SILK and CELT, SILK LBRR/FEC decoding and DTX.
+- Output gain (`OpusDecoder::set_gain` / `OPUS_SET_GAIN`, `opus_rs_decoder_set_gain`),
+  applied to decoded, concealed and FEC output.
 - Frame redundancy and mode-transition cross-fades, soft clipping of overloud
   output.
 - `OpusHead` and `dOps` parsing/writing, multistream channel mapping
@@ -41,6 +43,21 @@ First release of the pure-Rust Opus decoder.
   are checked against reference output; additionally 8000 packet-framing cases,
   571 extension-container cases and golden range-coder vectors generated with
   libopus.
+
+### Correctness notes
+
+- Decoder behaviour follows the Opus layer specification
+  (`docs/spec/opus-layer.md`): FEC mode takes H from the output slice
+  length, falls back to concealment when the last packet was CELT or when H is
+  shorter than a frame, conceals a prefix when H is longer, and skips soft
+  clipping; soft-clipping memory is cleared by good float decodes and left
+  untouched by losses and FEC; SILK is reset when the previous frame was
+  CELT; transition concealment runs before the main CELT decode with the
+  previous frame's band and gets the gain twice, like the reference.
+- SILK concealment of requests shorter than 10 ms runs a whole 10 ms frame
+  and returns the requested prefix.
+- All twelve official test vectors pass `opus_compare`; vector 10 now scores
+  98.2% (was 95.6%).
 
 ### Licensing
 

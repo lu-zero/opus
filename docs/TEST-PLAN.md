@@ -79,6 +79,10 @@ libopus 1.6.1-139 wherever a property is not obvious from the RFC alone.
 | Metadata on all 12 vectors | `tests/mka_conformance.rs::packet_metadata_matches_reference` | done |
 | PCM on all 12 vectors | `opus_compare` (official metric): all PASS, see the table below | done |
 | QEXT (feature `qext`) | `tests/qext_conformance.rs` (committed QEXT stream, max 1 LSB) | done |
+| Loss/FEC/gain/mode switches vs libopus | `tests/decoder_reference.rs` (mixed SILK/CELT/hybrid stream, worst 3 LSB) | done |
+| Output gain | `decoder::tests::gain_is_validated_and_applied` | done |
+| Soft-clip memory rules | `decoder::tests::softclip_memory_rules` | done |
+| Loss length validation and range | `decoder::tests::loss_length_is_validated_and_clears_range` | done |
 | Corrupted packets never panic | `tests/robustness.rs` (960 mutated packets) | done |
 | Hybrid SILK+CELT | final range exact on all vectors; PCM max 62/76/66/1 (05/06/10/12) | done, float residual |
 | Redundancy/side information | final range exact on all 12 vectors | done |
@@ -92,7 +96,7 @@ libopus 1.6.1-139 wherever a property is not obvious from the RFC alone.
 
 | Vector | 01 | 02 | 03 | 04 | 05 | 06 | 07 | 08 | 09 | 10 | 11 | 12 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Quality | 99.9 | 100.0 | 100.0 | 100.0 | 57.8 | 75.2 | 97.5 | 46.8 | 96.0 | 95.6 | 99.3 | 99.8 |
+| Quality | 99.9 | 100.0 | 100.0 | 100.0 | 57.8 | 75.2 | 97.5 | 46.8 | 96.0 | 98.2 | 99.3 | 99.8 |
 | Result | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
 
 The low scores on hybrid/CELT-transition vectors reflect float-level synthesis

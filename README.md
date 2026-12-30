@@ -16,7 +16,7 @@ checked against the reference C implementation, [libopus][1].
 * Supported: all Opus output rates (8/12/16/24/48 kHz), mono/stereo,
   multistream channel mapping and ambisonic projection (mapping families
   0/1/2/3), packet loss concealment (SILK and CELT), SILK LBRR/FEC, DTX,
-  soft clipping.
+  soft clipping and output gain (`OPUS_SET_GAIN`).
 * Extension payloads: QEXT decoding behind the `qext` feature; DRED entropy
   payload, RDOVAE features and LPCNet/FARGAN audio recovery (`src/dred.rs`,
   `src/dred/`). The neural weights are loaded at runtime, never embedded.

@@ -771,18 +771,17 @@ impl Silk {
         // in samples per channel at the API rate.
         let f20 = self.api_hz / 50;
         let f10 = self.api_hz / 100;
-        let f5 = self.api_hz / 200;
         let max_chunk = self.payload_ms * self.api_hz / 1000;
         let mut done = 0usize;
         while done < samples {
             let remaining = samples - done;
             let mut take = remaining.min(f20).min(max_chunk);
-            if take > f10 {
-                if take < f20 {
-                    take = f10;
-                }
-            } else if take > f5 && take < f10 {
-                take = f5;
+            // Like opus_decode_frame(): requests between 10 and 20 ms are
+            // shortened to 10 ms.  Shorter requests stay as they are: SILK
+            // always runs a whole 10 ms frame and only the first `take`
+            // samples are copied out.
+            if take > f10 && take < f20 {
+                take = f10;
             }
             self.conceal_one(out, done, take, dred.as_deref_mut());
             done += take;

@@ -4,11 +4,12 @@
  *
  * Input (stdin): repeated [u32 LE length][payload] (see examples/dump_mka.rs).
  * Actions file: one byte per packet:
- *   0 = decode, 1 = drop (packet loss / PLC), 2 = decode in-band FEC,
- *   3 = reset the decoder state.
+ *   0 = decode, 1 = drop (packet loss / PLC), 2 = decode in-band FEC with
+ *   H = the packet's own duration, 3 = reset the decoder state,
+ *   4 = decode in-band FEC with H = the last decoded duration.
  * Output: repeated [u32 LE samples][i16 interleaved PCM].
  *
- * Usage: opus_ref_loss <channels> <rate> <output.pcm> <actions>
+ * Usage: opus_ref_loss <channels> <rate> <output.pcm> <actions> [gain]
  *
  * Build:
  *   cc -O2 -I ../libopus/include -o /tmp/opus_ref_loss \
@@ -25,6 +26,7 @@ int main(int argc, char **argv) {
     int rate = argc > 2 ? atoi(argv[2]) : 48000;
     const char *path = argc > 3 ? argv[3] : "-";
     const char *actions_path = argc > 4 ? argv[4] : NULL;
+    int gain = argc > 5 ? atoi(argv[5]) : 0;
     FILE *out = strcmp(path, "-") == 0 ? stdout : fopen(path, "wb");
     FILE *actions = actions_path ? fopen(actions_path, "rb") : stdin;
     OpusDecoder *dec;
@@ -48,6 +50,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "opus_decoder_create: %s\n", opus_strerror(err));
         return 1;
     }
+    err = opus_decoder_ctl(dec, OPUS_SET_GAIN(gain));
+    if (err != OPUS_OK) {
+        fprintf(stderr, "opus_decoder_ctl(SET_GAIN): %s\n", opus_strerror(err));
+        return 1;
+    }
 
     while ((action = fgetc(actions)) != EOF) {
         int n = 0;
@@ -63,6 +70,8 @@ int main(int argc, char **argv) {
         } else if (action == 2) {
             int fs = opus_packet_get_nb_samples(pkt, (opus_int32)len, rate);
             n = opus_decode(dec, pkt, (opus_int32)len, pcm, fs, 1);
+        } else if (action == 4) {
+            n = opus_decode(dec, pkt, (opus_int32)len, pcm, last_samples, 1);
         } else if (action == 3) {
             opus_decoder_ctl(dec, OPUS_RESET_STATE);
         } else {
@@ -72,7 +81,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "decode error %d\n", n);
             return 1;
         }
-        if (action == 0 || action == 2) {
+        if (action == 0 || action == 2 || action == 4) {
             last_samples = n;
         }
         if (action != 3) {

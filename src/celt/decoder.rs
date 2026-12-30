@@ -375,7 +375,6 @@ impl Celt {
         });
         self.last_duration = pkt.frame_duration();
         self.last_band = start..end;
-        self.started = true;
     }
 
     /// Decode one frame into `out`, adding to it.
@@ -1388,7 +1387,24 @@ impl Celt {
         &mut self,
         out: &mut [f32],
         requested: usize,
+        dred: Option<&mut DredPlc>,
+    ) -> Result<usize> {
+        let band = self.last_band.clone();
+        self.conceal_samples_in_band(out, requested, dred, band)
+    }
+
+    /// Like [`conceal_samples_with_dred`](Self::conceal_samples_with_dred),
+    /// with an explicit band range.
+    ///
+    /// Used for mode-transition concealment, where the reference uses the CELT
+    /// state of the previous frame (start band 0 for CELT-only, 17 for hybrid)
+    /// and the end band of that frame.
+    pub(crate) fn conceal_samples_in_band(
+        &mut self,
+        out: &mut [f32],
+        requested: usize,
         mut dred: Option<&mut DredPlc>,
+        band: Range<usize>,
     ) -> Result<usize> {
         let channels = self.channels;
         let ds = self.downsample;
@@ -1405,7 +1421,6 @@ impl Celt {
             return Ok(produced);
         }
 
-        let band = self.last_band.clone();
         let last = self.last_duration.samples_48k();
         let accum = band.start != 0;
         let mut remaining = requested;

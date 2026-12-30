@@ -255,6 +255,31 @@ pub unsafe extern "C" fn opus_rs_decoder_reset(dec: *mut OpusRsDecoder) {
     }
 }
 
+/// Set the output gain in Q7.8 dB (`OPUS_SET_GAIN`), -32768..=32767.
+#[no_mangle]
+pub unsafe extern "C" fn opus_rs_decoder_set_gain(dec: *mut OpusRsDecoder, gain: i32) -> c_int {
+    if dec.is_null() {
+        return OPUS_RS_BAD_ARG;
+    }
+    match (*dec).inner.set_gain(gain) {
+        Ok(()) => OPUS_RS_OK,
+        Err(e) => error_code(e),
+    }
+}
+
+/// Get the output gain in Q7.8 dB.
+#[no_mangle]
+pub unsafe extern "C" fn opus_rs_decoder_get_gain(
+    dec: *const OpusRsDecoder,
+    gain: *mut i32,
+) -> c_int {
+    if dec.is_null() || gain.is_null() {
+        return OPUS_RS_BAD_ARG;
+    }
+    *gain = (*dec).inner.gain();
+    OPUS_RS_OK
+}
+
 /// Create a multistream/projection decoder from `OpusHead` extradata.
 #[no_mangle]
 pub unsafe extern "C" fn opus_rs_multistream_decoder_create(

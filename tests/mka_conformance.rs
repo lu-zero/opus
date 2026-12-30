@@ -167,9 +167,15 @@ fn loss_and_fec_are_usable() {
     let concealed = dec.decode_loss_float(&mut pcm, n).unwrap();
     assert_eq!(concealed, n);
 
+    // In FEC mode the output slice length selects the number of samples to
+    // reconstruct (H), like the frame_size argument of opus_decode().
     let second = Packet::parse(&packets[1]).unwrap();
-    let fec = dec.decode_float(&packets[1], &mut pcm, true).unwrap();
-    assert_eq!(fec, second.duration_48k());
+    let h = second.duration_48k();
+    let fec = dec
+        .decode_float(&packets[1], &mut pcm[..h * 2], true)
+        .unwrap();
+    assert_eq!(fec, h);
+    assert!(pcm[..h * 2].iter().all(|v| v.is_finite()));
 }
 
 #[test]

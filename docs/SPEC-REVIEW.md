@@ -1,0 +1,223 @@
+# Spec review (oc-1)
+
+Review of the clean-room specification drafts written by cc-1 under
+`docs/spec/`, checked against libopus 1.6.1-139 and this crate's
+conformance-tested implementation.
+
+## Foundation specs (packet-framing, range-coder, extensions)
+
+Verdict: format and level of detail are good, no factual errors found in the
+properties checked. Spot checks: TOC table, length coding, padding 255=254
+rule, R1-R7, self-delimited ordering, range decoder init/decode/update/uint/
+tell/tell_frac/Laplace/triangular, step distribution (matches `bands.c`
+`compute_theta`), storage shrink and skip-to-end, extension container rules
+and worked cases.
+
+Suggestions sent to the author: add a spec-to-RFC section map, use a
+consistent `[reference]` tag, state exact arithmetic types/rounding per
+algorithm, add a worked range-coder trace, include CELT tables as data
+appendices, add a glossary, and use a Status/Reference/Wire format/Conformance
+header for experimental features.
+
+## CELT specs (00..08 + tables.json)
+
+Verdict: excellent; `tables.json` matches the extracted CELT tables exactly.
+Issues found:
+
+1. **04-allocation.md section 4 step 3 - WITHDRAWN, not an error.** I first
+   read `per * w[j]` as wrong; the author correctly pointed out that the loop
+   always has `j = coded - 1`, so `W(j, coded) = band_edges[coded] -
+   band_edges[j] = w[j]`. Verified in libopus `celt/rate.c` (`j = codedBands-1;`
+   then `band_width = eBands[codedBands]-eBands[j]`). The spec now states this
+   explicitly.
+2. **06-bands.md section 7**: state that phase inversion is disabled when the
+   decoder was created with 1 channel (`disable_inv = channels == 1`, unless
+   `DISABLE_UPDATE_DRAFT`); the bit is read and then discarded.
+3. **08-plc.md sections 2, 3, 5.1**: libopus has two counters, `loss_duration`
+   and `plc_duration`. They are identical without DRED, but the reference uses
+   `plc_duration` for the noise decision (`>= 40`) and the fade test, and
+   `loss_duration` for noise energy decay and background-noise increase. The
+   spec should say they coincide in its stated scope or name both.
+4. **02-decoder-frame.md section 6 step 3**: mention `prefilter_and_fold`
+   (rebuild the tail with the current post-filter parameters just before
+   synthesis when the flag is set, then clear it) - 08 section 6 already
+   references this step.
+5. **05-pvq.md section 5**: note that the decoder runs the `dir = -1` rotation
+   order (stride2 pass first with `(s, c)`, then stride 1 with `(c, s)`), while
+   the encoder uses the opposite order.
+
+Uncovered cases suggested by the author: hybrid/shared range decoder and
+redundant frames are covered by official vectors 05/06/10/12
+(`tests/mka_conformance.rs`); disabled phase inversion is exercised by
+1-channel decoders (CELT tests on vectors 01/07).
+
+## Soft-clip and multistream specs
+
+Verdict: both accurate. Verified against libopus 1.6.1:
+
+* Soft clip: applied once per 16-bit packet over all frames, not on PLC/FEC
+  (early returns), not for float/24-bit (memory zeroed); per-stream clipping
+  in multistream; conversion/clamp/rounding rules; every step of the procedure
+  matches `opus_pcm_soft_clip_impl`; the four worked examples check out by
+  hand.
+* Multistream: OpusHead field table and version 0..15 rule; family table;
+  layout validation (`N >= 1`, `M <= N`, `K <= 255`, mapping `< K` or 255);
+  packet validation order (`len < 2*N-1`, duration agreement, <= 120 ms),
+  state-unchanged guarantee before decoding and partial advancement on later
+  failure; mapping formulas for `v < 2M`, `2M <= v < K`, 255; projection math
+  (`out[r] = sum_k D[r][k] * decoded[k]`, column-wise Q15, /32768). Both
+  reference behaviours reported by the author were confirmed:
+  - 16-bit projection **wraps** on overflow (`output[...] += (tmp + 16384) >> 15`
+    into an `opus_int16`), it does not clamp.
+  - Family 3 with `C < K`: the reference builds the multistream layout with
+    identity mapping `mapping[i] = i` for `i < C`, so only decoded channels
+    `0..C-1` are used and columns `C..K-1` are ignored; `C > K` is refused by
+    `validate_layout` (because `mapping[K] = K >= K`).
+
+Minor suggestions sent: quote the exact RFC 8486 section 5.2 sentence for the
+unknown-family rule (RFC 8486 text is not in the local libopus/doc checkout;
+RFC 7845 section 5.1.1 says reserved families 2..254 SHOULD act as 255);
+spell out the concrete RFC rule for C != K in section 4; note that the
+reference's built-in ambisonic matrices default to order 5 (build option can
+raise it to 12) though RFC 8486 allows up to order 14.
+
+## QEXT spec (docs/spec/celt/09-qext.md)
+
+Verdict: accurate and complete.  Verified against libopus 1.6.1-139 built with
+`ENABLE_QEXT` and against our `qext`-feature port:
+
+* Payload discovery/conditions (first ID 124 for the frame, empty or > 12000
+  bytes ignored, none for FEC/DTX/redundant frames) match
+  `opus_decode_native()` and `celt_decode_with_ec_dred()`.
+* "Always in a QEXT build" gains: `mid = cos_norm2(theta30 / 2^30)` and
+  `side = cos_norm2(1 - t)` in both mono splits and stereo bands, with
+  `theta30 = itheta * 65536` when there is no refinement; integer `C(x)` is
+  still used for `delta`.  Matches `celt/bands.c` under `ENABLE_QEXT`.
+* Frame order, the QEXT header (`qext_end`, stereo params, intra, coarse
+  energy with its own `qext_oldBandE` state), the 14-band QEXT mode
+  (`eBands` 100..240, `logN` 27, `effEBands` 2 at 48 kHz), the pulse-cost
+  table (matched against the extracted `QEXT_CACHE_BITS`), depths and depth
+  iCDFs, extra fine energy, refinement of normal bands (budget, distribution,
+  angle refinement, bits per coefficient, pulse and cube refinements),
+  extra-band loop, cube partition/vector, synthesis and final range XOR all
+  match the reference.
+* 96 kHz output/concealment sections were checked against the 96 kHz mode
+  constants (`mode96000_1920_240`, overlap 240, pre-emphasis
+  `0.92300415 / 0.22000122 / 0.66101074`) but are spec-only for us: our
+  decoder only supports 8-48 kHz output.
+* Known libopus defect: **confirmed** and **not present in our port**.
+  In libopus `quant_all_bands()` (`celt/bands.c:1653`) sets
+  `lowband_scratch = X_ + M*eBands[m->effEBands-1]`.  For the QEXT mode at
+  48 kHz, `compute_qext_mode()` (`celt/modes.c:517-519`) yields `effEBands = 2`,
+  so `lowband_scratch = X + M*eBands[1] = X + 110*M`, which is channel 0's
+  extra band 1 (22-24 kHz).  During dual-stereo decoding of band 1, channel 0
+  decodes into `X1`; then channel 1's `quant_band` copies its lowband into the
+  same `lowband_scratch` (`X1`), overwriting channel 0's band-1 output.  The
+  final range is unaffected.  Our port allocates a separate
+  `lowband_scratch = vec![0f32; 176]` in `src/celt/bands.rs:1112`, so it does
+  not alias the spectrum and does not have the defect.
+* Author's corrections to 08-plc.md verified: libopus uses `ac[0] *= 1.0001f`
+  (`celt/celt_decoder.c`), and periodic concealment can diverge substantially
+  on rare frames.
+
+## DRED specs (docs/spec/dred.md, nn-layers.md, neural-plc.md) and 08-plc correction
+
+### 08-plc section 1 correction (concealment limited to the last packet's frame duration)
+
+Verified: our port does limit each concealment step to the last packet's frame size.
+
+* CELT: `Celt::conceal_samples_with_dred` in `src/celt/decoder.rs` sets
+  `let last = self.last_duration.samples_48k();` and caps each step with
+  `remaining.min(960).min(last)` (plus the 10/5 ms rounding).
+* SILK: `Silk::conceal_with_dred` in `src/silk/decoder.rs` uses
+  `let max_chunk = self.payload_ms * self.api_hz / 1000;` and
+  `remaining.min(f20).min(max_chunk)`.
+* So a 20 ms gap after 2.5 ms CELT frames is eight 2.5 ms steps.
+
+### dred.md / nn-layers.md / neural-plc.md
+
+All checked against libopus 1.6.1-139 (`dred_decoder.c`, `dred_coding.c`,
+`nnet.c`, `nnet_arch.h`, `vec.h`, `vec_neon.h`, `parse_lpcnet_weights.c`,
+`write_lpcnet_weights.c`, `freq.c`, `lpcnet_enc.c`, `lpcnet_plc.c`,
+`fargan.c`, `pitchdnn.c`, `opus_decoder.c`).
+
+Confirmed:
+* Header order and the qmax symbol, state/latent decoding, clamp and
+  `v*256/scale`, latency-count formula and stop condition match `dred_ec_decode`.
+  All worked examples of section 8 were reproduced with our Rust decoder:
+  sample packet -> L=4 offset=10 available=6480 silent=0; `fc 44 0c` payload ->
+  L=3 offset=-241 available=34680 silent=28920; wrong version followed by good
+  -> good used; good then malformed -> good used; malformed first -> error;
+  prefix without payload -> no DRED; frame index 1 of 2 (20 ms frames) ->
+  offset -233; frame index 3 of 4 -> offset -217.
+  (`dred::parse` defaults to frame offset 0; callers must use
+  `parse_with_limits(data, max, f)` with `f = ext.frame * frame_size / 120`,
+  which is what the core does.)
+* RDOVAE network shapes and its float/int8 split match `dred_rdovae_dec.c`.
+* Wall-clock feature mapping `base = floor((D + offset*T/4)/T) - 2` and the
+  `n = -2` start when the concealment is fresh match `opus_decoder.c:749-773`.
+* nn-layers: int8 8x4 block layout, `floor(0.5 + 127*x)` rounding, activation
+  coefficients, sigmoid = 0.5 + 0.5*tanh(x/2), GRU equations (g scales the
+  recurrent term), `DNNw` record format, header checks (head/version not
+  checked), sparse index validation, `subias`/`diag` notes all match.
+* neural-plc: window, cosine, band edges and corrections, cepstrum, Burg,
+  feature vector, pitch network shapes, concealment state model
+  (blend/analysis_pos/predict_pos/loss_count), vocoder shapes and constants,
+  and the CELT integration (sinc filter taps, history pre-emphasis, 640-sample
+  resampling, cross-fade) match.
+* Re-ran our reference tests with the model blob:
+  `reference_analysis_frontend` features max deviation 3.5762787e-7 (1 value),
+  `reference_fargan` max 0, `reference_plc` 1600/1600 samples identical.
+
+Minor suggestions:
+* nn-layers.md section 4 describes the reference `DNNw` file format; this crate
+  uses its own runtime blob (`DREDAUD1`, documented in `src/dred/audio_model.rs`
+  and `docs/DRED.md`). Worth a sentence that section 4 is the reference model
+  loading format, not a bitstream requirement.
+* neural-plc.md section 7.1 mentions decoder complexity >= 5 for neural PLC;
+  note that libopus's default complexity is 0 and that this crate exposes a
+  boolean `set_deep_plc()` instead of a complexity control.
+* dred.md section 2: could state explicitly that a coded qmax ranges q0+1..=14
+  and 15 is only the "not coded"/low symbol case (matches
+  `nvals = 14 - q0`).
+
+## Opus layer spec (docs/spec/opus-layer.md)
+
+Verdict: accurate; no factual errors found against libopus 1.6.1-139
+(`src/opus_decoder.c`).  The four "easy to miss" checks were run against our
+port and three real port bugs were found and fixed:
+
+| Check | Result |
+| --- | --- |
+| 1. Transition concealment gets gain twice | Implemented with the new output gain; verified by the mixed-stream reference test (transition call matches libopus within 1 LSB) |
+| 2. Soft clip only for good 16-bit packets; loss/FEC skip and keep memory | **Was wrong**: FEC applied soft clip and float decodes never cleared the memory. Fixed: `decode` skips soft clip when `fec`, `decode_float`/`decode_self_delimited` clear `softclip_mem` on a good packet, losses/FEC leave it unchanged. Test `decoder::tests::softclip_memory_rules` |
+| 3. FEC falls back to concealment if the LAST PACKET was CELT | **Was wrong**: FEC ignored H/last mode and looped all frames. Implemented `OpusDecoder::decode_fec_float`: H = `out.len()/channels`; fallback if H < packet F, packet is CELT-only, or last packet mode was CELT; conceal prefix if H > F; decode first frame only; gain applied. Tests `fec_falls_back_to_concealment`, `fec_longer_than_the_packet_conceals_the_prefix`, and libopus reference stream |
+| 4. SILK -> CELT with redundancy: CELT is not reset at the next CELT frame | Already correct (`!self.prev.redundancy` guard) |
+
+Other port bugs found while checking the spec and fixed:
+
+* Missing `silk.flush()` when the previous frame was CELT-only (spec section 4
+  step 2).  Effect on vector 10: max PCM error 66 -> 9 LSB, RMS 1.293 ->
+  0.067, `opus_compare` 95.6% -> 98.2%.
+* Transition concealment for hybrid-after-CELT ran after the main CELT decode
+  (state already modified).  Moved before the main CELT decode, and the CELT
+  PLC now uses the previous frame's band (0..end for CELT, 17..end for hybrid)
+  and hybrid transitions run CELT concealment instead of the silence
+  fade-out.  Mixed-stream reference test: worst error dropped from 10473 to 3
+  LSB.
+* SILK concealment rounded 5..10 ms requests to 5 ms.  SILK-only keeps the
+  request (runs a whole 10 ms frame and writes the prefix); hybrid rounds to
+  5 ms at the Opus layer like the reference.  Test
+  `silk_conceal_shorter_than_10ms_uses_a_10ms_frame`.
+* DTX (0/1-byte) frames inside a good packet now conceal in the previous mode
+  (including both SILK and CELT layers for hybrid) and no longer mark CELT as
+  started before decoding.
+* Loss clears the final range, updates `prev`, and `reset()` clears
+  `prev`/`last_range`/`last_frame_samples` while keeping gain and
+  `ignore_extensions`.  Loss length must be a positive multiple of 2.5 ms;
+  lengths above 120 ms are supported.
+
+Reference data added: `tests/data/loss_fec_gain.{packets,actions}` and
+`tests/data/loss_fec_gain_ref.pcm` (generated with `tools/opus_ref_loss.c`
+from libopus, gain 512), checked by `tests/decoder_reference.rs` through the
+public i16 API (worst error 3 LSB over the whole stream).
