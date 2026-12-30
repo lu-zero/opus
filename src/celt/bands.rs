@@ -1,0 +1,1165 @@
+//! CELT band splitting, stereo processing, folding and collapse masks.
+
+use crate::range::RangeDecoder;
+
+use super::alloc::Allocation;
+use super::pvq::{
+    collapse_mask, cost_list, decode_vector, integer_cosine, integer_log_ratio,
+    normalize_and_spread_with_k, pulses,
+};
+use super::tables::{BAND_EDGES, LOG_WIDTH};
+
+#[derive(Clone, Debug)]
+pub struct Angle {
+    pub itheta: i32,
+    pub inv: bool,
+    pub delta: i32,
+    pub mid: f32,
+    pub side: f32,
+    pub fill: u32,
+    pub used: i32,
+    pub xb: i32,
+}
+
+pub struct BandContext<'a, 'b, 'c> {
+    pub rd: &'a mut RangeDecoder<'b>,
+    pub lm: usize,
+    pub m: usize,
+    pub start: usize,
+    pub coded: usize,
+    pub blocks: usize,
+    pub spread: usize,
+    pub tf_change: [i32; 21],
+    pub intensity: usize,
+    pub dual: bool,
+    pub phase_inversion_disabled: bool,
+    pub total8: i32,
+    pub balance: i32,
+    pub seed: u32,
+    pub fold: [Vec<f32>; 2],
+    pub masks: [[u32; 21]; 2],
+    pub source: usize,
+    pub may_move: bool,
+    pub pulse_bits: [i32; 21],
+    pub caps: [i32; 21],
+    pub xr: Option<&'a mut RangeDecoder<'c>>,
+    pub x_total: i32,
+    pub x_bits: [i32; 21],
+    pub x_balance: i32,
+    pub last_xt: i32,
+    pub extra: bool,
+}
+
+impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
+    fn position(&self, band: usize) -> usize {
+        if self.extra {
+            10 * self.m * band
+        } else {
+            self.m * (BAND_EDGES[band] - BAND_EDGES[self.start])
+        }
+    }
+
+    fn noise(&mut self) -> i32 {
+        self.seed = self
+            .seed
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        (self.seed as i32) >> 20
+    }
+
+    fn noise_bit(&mut self) -> bool {
+        self.seed = self
+            .seed
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        self.seed & 0x8000 != 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_n1(&mut self, remaining: &mut i32) -> (f32, u32) {
+        let sign = if *remaining >= 8 {
+            *remaining -= 8;
+            self.rd.bits(1) != 0
+        } else {
+            false
+        };
+        (if sign { -1.0 } else { 1.0 }, 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_one(
+        &mut self,
+        band: usize,
+        n: usize,
+        budget: i32,
+        xb: i32,
+        blocks: usize,
+        tf_change: i32,
+        gain: f32,
+        fill: u32,
+        folding: Option<&[f32]>,
+        remaining: &mut i32,
+    ) -> (Vec<f32>, u32, Vec<f32>) {
+        if n == 1 {
+            let (x, mask) = self.decode_n1(remaining);
+            return (vec![x], mask, vec![x]);
+        }
+        let original_blocks = blocks;
+        let original_tf = tf_change;
+        let up = tf_change.max(0) as usize;
+        let mut work_fill = fill;
+        let mut work_fold = folding.map(|x| x.to_vec());
+        let mut work_blocks = blocks >> up.min(31);
+        if work_blocks == 0 {
+            work_blocks = 1;
+        }
+        let mut blk = (n / blocks.max(1)) << up;
+
+        for k in 0..up {
+            if let Some(x) = work_fold.as_mut() {
+                haar(x, n >> k, 1 << k);
+            }
+            work_fill = merge_fill_pairs(work_fill);
+        }
+        let mut tf = tf_change;
+        let mut down = 0usize;
+        while tf < 0 && blk % 2 == 0 {
+            if let Some(x) = work_fold.as_mut() {
+                haar(x, blk, work_blocks);
+            }
+            work_fill |= work_fill << work_blocks;
+            work_blocks *= 2;
+            blk /= 2;
+            tf += 1;
+            down += 1;
+        }
+        if work_blocks > 1 {
+            if let Some(x) = work_fold.as_mut() {
+                reorder(
+                    x,
+                    work_blocks << up,
+                    blk >> up,
+                    original_blocks == 1,
+                    true,
+                );
+            }
+        }
+
+        let (mut coefficients, mut mask) = self.decode_partitions(
+            band,
+            n,
+            budget,
+            xb,
+            work_blocks,
+            self.lm as i32,
+            gain,
+            work_fill,
+            work_fold.as_deref(),
+            remaining,
+        );
+        if work_blocks > 1 {
+            reorder(
+                &mut coefficients,
+                work_blocks << up,
+                blk >> up,
+                original_blocks == 1,
+                false,
+            );
+        }
+        let mut inverse_blocks = work_blocks;
+        let mut inverse_blk = blk;
+        for _ in 0..down {
+            inverse_blocks /= 2;
+            inverse_blk *= 2;
+            mask |= mask >> inverse_blocks;
+            haar(&mut coefficients, inverse_blk, inverse_blocks);
+        }
+        for k in 0..up {
+            mask = spread_fill_pairs(mask);
+            haar(&mut coefficients, n >> k, 1 << k);
+        }
+        if original_blocks < 32 {
+            mask &= (1u32 << original_blocks) - 1;
+        }
+        let norm = (n as f32).sqrt();
+        let folding_output: Vec<f32> = coefficients.iter().map(|x| x * norm).collect();
+        let _ = original_tf;
+        (coefficients, mask, folding_output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_partitions(
+        &mut self,
+        band: usize,
+        mut n: usize,
+        mut budget: i32,
+        mut xb: i32,
+        mut blocks: usize,
+        mut level: i32,
+        gain: f32,
+        mut fill: u32,
+        folding: Option<&[f32]>,
+        remaining: &mut i32,
+    ) -> (Vec<f32>, u32) {
+        if self.extra && budget > 24 * n as i32 + 27 + 8 + 8 * self.lm as i32 {
+            return self.decode_cube_partition(n, budget, blocks, level, gain, remaining);
+        }
+        let (list, qmax) = if self.extra {
+            extra_cost_list(level)
+        } else {
+            normal_costs(level, band)
+        };
+        let split = level >= 0
+            && n > 2
+            && budget > cost_at(&list, qmax) + 11;
+        if split {
+            let b0 = blocks;
+            n /= 2;
+            level -= 1;
+            if blocks == 1 {
+                fill = (fill & 1) | (fill << 1);
+            }
+            blocks = (blocks + 1) >> 1;
+            let mut angle_budget = budget;
+            let angle = self.decode_angle(
+                band,
+                n,
+                &mut angle_budget,
+                &mut xb,
+                blocks,
+                b0,
+                level,
+                false,
+                fill,
+                remaining,
+            );
+            budget = angle_budget;
+            xb = angle.xb;
+            fill = angle.fill;
+            let mut delta = angle.delta;
+            if b0 > 1 && angle.itheta != 0 && angle.itheta != 16384 {
+                if angle.itheta > 8192 {
+                    delta -= delta >> (4 - level);
+                } else {
+                    delta = (delta + ((8 * n as i32) >> (5 - level))).min(0);
+                }
+            }
+            let mb = budget.min((budget - delta) / 2).max(0);
+            let mut sb = budget - mb;
+            let mut mb = mb;
+            *remaining -= angle.used;
+            let first_fold = folding.map(|x| &x[..n]);
+            let second_fold = folding.map(|x| &x[n..2 * n]);
+            let first_fill = fill;
+            let second_fill = fill >> blocks;
+            let first_mid = mb >= sb;
+            let first_coeff;
+            let second_coeff;
+            let first_mask;
+            let second_mask;
+
+            if first_mid {
+                let before = *remaining;
+                let decoded = self.decode_partitions(
+                    band, n, mb, xb / 2, blocks, level, gain * angle.mid, first_fill,
+                    first_fold, remaining,
+                );
+                first_coeff = decoded.0;
+                first_mask = decoded.1;
+                let decrease = before - *remaining;
+                let extra = mb - decrease;
+                if extra > 24 && angle.itheta != 0 {
+                    sb += extra - 24;
+                }
+                let decoded = self.decode_partitions(
+                    band, n, sb, xb / 2, blocks, level, gain * angle.side, second_fill,
+                    second_fold, remaining,
+                );
+                second_coeff = decoded.0;
+                second_mask = decoded.1;
+            } else {
+                let before = *remaining;
+                let decoded = self.decode_partitions(
+                    band, n, sb, xb / 2, blocks, level, gain * angle.side, second_fill,
+                    second_fold, remaining,
+                );
+                second_coeff = decoded.0;
+                second_mask = decoded.1;
+                let decrease = before - *remaining;
+                let extra = sb - decrease;
+                if extra > 24 && angle.itheta != 16384 {
+                    mb += extra - 24;
+                }
+                let decoded = self.decode_partitions(
+                    band, n, mb, xb / 2, blocks, level, gain * angle.mid, first_fill,
+                    first_fold, remaining,
+                );
+                first_coeff = decoded.0;
+                first_mask = decoded.1;
+            }
+            let mut coefficients = vec![0.0; 2 * n];
+            coefficients[..n].copy_from_slice(&first_coeff);
+            coefficients[n..].copy_from_slice(&second_coeff);
+            let mask = first_mask | (second_mask << (b0 >> 1));
+            return (coefficients, mask);
+        }
+
+        let refinement_r = self.refinement_resolution(n, xb);
+        let mut q = choose_cost(&list, budget);
+        *remaining -= cost_at(&list, q);
+        while *remaining < 0 && q > 0 {
+            *remaining += cost_at(&list, q);
+            q -= 1;
+            *remaining -= cost_at(&list, q);
+        }
+        if q == 0 && self.xr.is_some() && xb > 16 * n as i32 {
+            return self.cube_vector(n, refinement_r, blocks, gain);
+        }
+        if q == 0 {
+            fill &= if blocks >= 32 { u32::MAX } else { (1u32 << blocks) - 1 };
+            if fill == 0 {
+                return (vec![0.0; n], 0);
+            }
+            let mut coefficients = vec![0.0; n];
+            let mask;
+            if let Some(fold) = folding {
+                for j in 0..n {
+                    let noise = if self.noise_bit() { 1.0 / 256.0 } else { -1.0 / 256.0 };
+                    coefficients[j] = fold[j] + noise;
+                }
+                mask = fill;
+            } else {
+                for j in 0..n {
+                    coefficients[j] = self.noise() as f32;
+                }
+                mask = if blocks >= 32 { u32::MAX } else { (1u32 << blocks) - 1 };
+            }
+            normalize_to_gain(&mut coefficients, gain);
+            spread_existing(&mut coefficients, blocks, self.spread, 0);
+            return (coefficients, mask);
+        }
+
+        let k = pulses(q);
+        let mut y = decode_vector(self.rd, n, k);
+        if self.xr.is_some() && refinement_r >= 2 {
+            y = self.refine_vector(y, n, k, refinement_r);
+        }
+        let mask = collapse_mask(&y, blocks);
+        let mut coefficients = vec![0.0; n];
+        normalize_and_spread_with_k(&y, gain, blocks, self.spread, k, &mut coefficients);
+        (coefficients, mask)
+    }
+
+    fn decode_cube_partition(
+        &mut self,
+        mut n: usize,
+        mut budget: i32,
+        mut blocks: usize,
+        mut level: i32,
+        gain: f32,
+        remaining: &mut i32,
+    ) -> (Vec<f32>, u32) {
+        *remaining = self.x_total - self.rd.tell_frac() as i32;
+        budget = budget.min(*remaining);
+        if level <= 0 || budget <= 16 * n as i32 {
+            budget = (budget + (8 * (n as i32 - 1)) / 2).min(*remaining);
+            let r = (((budget - 8 - 27 - 8 * level - 1) / (n as i32 - 1)) >> 3).clamp(0, 14);
+            let result = self.cube_vector(n, r, blocks, gain);
+            *remaining = self.x_total - self.rd.tell_frac() as i32;
+            return result;
+        }
+        let n0 = n;
+        n /= 2;
+        level -= 1;
+        blocks = (blocks + 1) >> 1;
+        let a = (16.min((budget >> 3) / (n0 as i32 - 1) + 1)).clamp(0, 16);
+        let theta30 = self.rd.decode_uint((1u32 << a) + 1) as i32 * (1i32 << (30 - a));
+        budget -= 8 * a;
+        let delta = ((n0 as i32 - 1) * 23 * ((theta30 >> 16) - 8192)) >> 14;
+        let b1 = if theta30 == 0 {
+            budget
+        } else if theta30 == 1 << 30 {
+            0
+        } else {
+            ((budget - delta) / 2).clamp(0, budget)
+        };
+        let b2 = budget - b1;
+        let t = theta30 as f32 / 1_073_741_824.0;
+        let first = self.decode_cube_partition(
+            n,
+            b1,
+            blocks,
+            level,
+            gain * (std::f32::consts::FRAC_PI_2 * t).cos(),
+            remaining,
+        );
+        let second = self.decode_cube_partition(
+            n,
+            b2,
+            blocks,
+            level,
+            gain * (std::f32::consts::FRAC_PI_2 * (1.0 - t)).cos(),
+            remaining,
+        );
+        let mut coefficients = vec![0.0; 2 * n];
+        coefficients[..n].copy_from_slice(&first.0);
+        coefficients[n..].copy_from_slice(&second.0);
+        *remaining = self.x_total - self.rd.tell_frac() as i32;
+        (coefficients, first.1 | second.1)
+    }
+
+    fn refinement_resolution(&mut self, n: usize, xb: i32) -> i32 {
+        if self.xr.is_none() || n <= 1 {
+            return 0;
+        }
+        let x_total = self.x_total;
+        let x = self.xr.as_deref_mut().unwrap();
+        let mut r = (xb / (n as i32 - 1)) >> 3;
+        let left = x_total - x.tell_frac() as i32;
+        if left < 8 * ((r + 1) * (n as i32 - 1) + n as i32) {
+            r = ((((left - 8 * n as i32) / (n as i32 - 1)) >> 3) - 1).max(0);
+        }
+        r.min(14)
+    }
+
+    fn refine_vector(&mut self, mut y: Vec<i32>, n: usize, k: usize, r: i32) -> Vec<i32> {
+        if r < 2 {
+            return y;
+        }
+        let up = (1i32 << r) - 1;
+        for v in &mut y {
+            *v *= up;
+        }
+        let x_total = self.x_total;
+        let xb_bytes = x_total / 64;
+        if n == 2 {
+            let x = self.xr.as_deref_mut().unwrap();
+            let d = x.decode_uint(up as u32) as i32 - (up - 1) / 2;
+            if y[1] == 0 {
+                y[1] = if y[0] > 0 { -d } else { d };
+                if d != 0 {
+                    y[0] -= y[0].signum() * d.abs();
+                }
+            } else if y[1] > 0 {
+                y[0] += d;
+                if y[0] > 0 { y[1] -= d; } else { y[1] += d; }
+            } else {
+                y[0] -= d;
+                if y[0] > 0 { y[1] -= d; } else { y[1] += d; }
+            }
+            let _ = xb_bytes;
+            return y;
+        }
+        let p = if 8 * xb_bytes as i32 - self.xr.as_deref_mut().unwrap().tell() as i32
+            > (n as i32 - 1) * (r + 3) + 1
+        {
+            3
+        } else {
+            1
+        };
+        let x = self.xr.as_deref_mut().unwrap();
+        let mut ds = vec![0i32; n];
+        for j in 0..n - 1 {
+            if x.decode_bit(p as u32) == 0 {
+                ds[j] = x.bits(r as u32) as i32 - ((1i32 << (r - 1)) - 1);
+            } else {
+                let sign = x.bits(1) != 0;
+                let mut d = x.bits((r - 1) as u32) as i32 + (1i32 << (r - 1));
+                if sign { d = -d; }
+                ds[j] = d;
+            }
+        }
+        let last_sign = if y[n - 1] == 0 {
+            x.bits(1) != 0
+        } else {
+            y[n - 1] < 0
+        };
+        for j in 0..n - 1 {
+            y[j] += ds[j];
+        }
+        let sum: i32 = y[..n - 1].iter().map(|v| v.abs()).sum();
+        let magnitude = up * k as i32 - sum;
+        y[n - 1] = if last_sign { -magnitude } else { magnitude };
+        let _ = x_total;
+        y
+    }
+
+    fn cube_vector(&mut self, n: usize, r: i32, blocks: usize, gain: f32) -> (Vec<f32>, u32) {
+        let mut k = 1i32 << r;
+        if blocks > 1 {
+            k = (k - 1).max(1);
+        }
+        if k == 1 {
+            return (vec![0.0; n], 0);
+        }
+        let values = if let Some(x) = self.xr.as_deref_mut() {
+            decode_cube_vector(x, n, r, k)
+        } else {
+            decode_cube_vector(self.rd, n, r, k)
+        };
+        let mut out = vec![0.0; n];
+        for j in 0..n {
+            out[j] = values[j] as f32;
+        }
+        normalize_to_gain(&mut out, gain);
+        let mask = if blocks >= 32 { u32::MAX } else { (1u32 << blocks) - 1 };
+        (out, mask)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_angle(
+        &mut self,
+        band: usize,
+        n: usize,
+        budget: &mut i32,
+        xb: &mut i32,
+        blocks: usize,
+        b0: usize,
+        level: i32,
+        stereo: bool,
+        mut fill: u32,
+        remaining: &mut i32,
+    ) -> Angle {
+        let pc = if self.extra { 27 + 8 * level } else { LOG_WIDTH[band] + 8 * level };
+        let off = (pc >> 1) - if stereo && n == 2 { 16 } else { 4 };
+        let d = 2 * n as i32 - 1 - if stereo && n == 2 { 1 } else { 0 };
+        let qb = 64.min(*budget - pc - 32).min((*budget + d * off) / d);
+        let qn = if qb < 4 {
+            1
+        } else {
+            const VALUES: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048];
+            let value = VALUES[(qb % 8) as usize] >> (14 - (qb >> 3));
+            (((value + 1) >> 1) * 2).max(2)
+        };
+        let qn = if stereo && band >= self.intensity { 1 } else { qn };
+        let before = self.rd.tell_frac() as i32;
+        let (itheta, inv) = if qn > 1 {
+            let k = if stereo && n > 2 {
+                self.rd.decode_step(qn as u32)
+            } else if b0 > 1 || (stereo && n == 2) {
+                self.rd.decode_uint(qn as u32 + 1)
+            } else {
+                self.rd.decode_triangular(qn as u32)
+            };
+            ((k as i32 * 16384) / qn, false)
+        } else if stereo {
+            let inv = if *budget > 16 && *remaining > 16 {
+                let inv = self.rd.decode_bit(2) != 0;
+                if self.phase_inversion_disabled {
+                    false
+                } else {
+                    inv
+                }
+            } else {
+                false
+            };
+            (0, inv)
+        } else {
+            (0, false)
+        };
+        let mut theta30 = 0u32;
+        if qn > 1 {
+            theta30 = (itheta as i64 * 65536).clamp(0, 1 << 30) as u32;
+            if let Some(x) = self.xr.as_deref_mut() {
+                let x_total = self.x_total;
+                *xb = (*xb).min(x_total - x.tell_frac() as i32);
+                if *xb >= 16 * n as i32 && x_total - x.tell_frac() as i32 - 1 > 16 {
+                    let before_x = x.tell_frac() as i32;
+                    let r = (*xb / (8 * (2 * n as i32 - 1))).clamp(2, 14);
+                    let q = x.decode_uint((1u32 << r) - 1) as i32
+                        - ((1u32 << (r - 1)) - 1) as i32;
+                    let refined = itheta as i64 * 65536
+                        + q as i64 * (1i64 << 30)
+                            / (qn as i64 * ((1i64 << r) - 1));
+                    theta30 = refined.clamp(0, 1 << 30) as u32;
+                    *xb -= x.tell_frac() as i32 - before_x;
+                }
+            }
+        }
+        let used = self.rd.tell_frac() as i32 - before;
+        *budget -= used;
+        let (im, is, delta) = if itheta == 0 {
+            (32767, 0, -16384)
+        } else if itheta == 16384 {
+            (0, 32767, 16384)
+        } else {
+            let im = integer_cosine(itheta);
+            let is = integer_cosine(16384 - itheta);
+            let t = integer_log_ratio(is, im);
+            let delta = super::pvq::mulr((n as i32 - 1) * 128, t);
+            (im, is, delta)
+        };
+        if itheta == 0 {
+            fill &= if blocks >= 32 { u32::MAX } else { (1u32 << blocks) - 1 };
+        } else if itheta == 16384 {
+            fill >>= blocks;
+        }
+        let t = theta30 as f32 / 1_073_741_824.0;
+        let mid = (std::f32::consts::FRAC_PI_2 * t).cos();
+        let side = (std::f32::consts::FRAC_PI_2 * (1.0 - t)).cos();
+        let _ = (im, is);
+        Angle {
+            itheta,
+            inv,
+            delta,
+            mid,
+            side,
+            fill,
+            used,
+            xb: *xb,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_stereo(
+        &mut self,
+        band: usize,
+        n: usize,
+        mut budget: i32,
+        mut xb: i32,
+        blocks: usize,
+        fill: u32,
+        folding: Option<&[f32]>,
+        remaining: &mut i32,
+    ) -> (Vec<f32>, Vec<f32>, u32, Vec<f32>) {
+        if n == 1 {
+            let (x, mask) = self.decode_n1(remaining);
+            let (y, _) = self.decode_n1(remaining);
+            return (vec![x], vec![y], mask, vec![x]);
+        }
+        let original_fill = fill;
+        let b0 = blocks;
+        let mut angle_budget = budget;
+        let angle = self.decode_angle(
+            band, n, &mut angle_budget, &mut xb, blocks, b0, self.lm as i32, true, fill,
+            remaining,
+        );
+        budget = angle_budget;
+        xb = angle.xb;
+        if n == 2 {
+            let sb = if angle.itheta != 0 && angle.itheta != 16384 { 8 } else { 0 };
+            let mb = budget - sb;
+            *remaining -= angle.used + sb;
+            let sg = if sb > 0 {
+                if self.rd.bits(1) != 0 { -1.0 } else { 1.0 }
+            } else {
+                1.0
+            };
+            let main_is_y = angle.itheta > 8192;
+            let (z, mask, fold_output) = self.decode_one(
+                band, n, mb, xb, blocks, self.tf_change[band], 1.0, original_fill,
+                folding, remaining,
+            );
+            let other = vec![-sg * z[1], sg * z[0]];
+            let (mut x, mut y) = if main_is_y {
+                (other, z.clone())
+            } else {
+                (z.clone(), other)
+            };
+            for v in &mut x {
+                *v *= angle.mid;
+            }
+            for v in &mut y {
+                *v *= angle.side;
+            }
+            let mut left = vec![0.0; 2];
+            let mut right = vec![0.0; 2];
+            for j in 0..2 {
+                left[j] = x[j] - y[j];
+                right[j] = x[j] + y[j];
+            }
+            if angle.inv {
+                for v in &mut right {
+                    *v = -*v;
+                }
+            }
+            return (left, right, mask, fold_output);
+        }
+
+        let mb = budget.min((budget - angle.delta) / 2).max(0);
+        let mut sb = budget - mb;
+        let mut mb = mb;
+        *remaining -= angle.used;
+        let mid_fill = angle.fill;
+        let side_fill = angle.fill >> blocks;
+        let first_mid = mb >= sb;
+        let big = mb.max(sb);
+        let move_xb = if xb != 0 {
+            (xb / 2).min((big - self.caps[band] / 2).max(0)).max(0)
+        } else {
+            0
+        };
+        let (mid_xb, side_xb) = if first_mid {
+            (xb / 2 + move_xb, xb / 2 - move_xb)
+        } else {
+            (xb / 2 - move_xb, xb / 2 + move_xb)
+        };
+        let x;
+        let y;
+        let xmask;
+        let ymask;
+        let fold_output;
+        if first_mid {
+            let before = *remaining;
+            let decoded = self.decode_one(
+                band, n, mb, mid_xb, blocks, self.tf_change[band], 1.0, mid_fill,
+                folding, remaining,
+            );
+            x = decoded.0;
+            xmask = decoded.1;
+            fold_output = decoded.2;
+            let decrease = before - *remaining;
+            let extra = mb - decrease;
+            if extra > 24 && angle.itheta != 0 {
+                sb += extra - 24;
+            }
+            if self.extra {
+                sb = sb.min((*remaining).max(0));
+            }
+            let decoded = self.decode_one(
+                band, n, sb, side_xb, blocks, self.tf_change[band], angle.side, side_fill,
+                None, remaining,
+            );
+            y = decoded.0;
+            ymask = decoded.1;
+        } else {
+            let before = *remaining;
+            let decoded = self.decode_one(
+                band, n, sb, side_xb, blocks, self.tf_change[band], angle.side, side_fill,
+                None, remaining,
+            );
+            y = decoded.0;
+            ymask = decoded.1;
+            let decrease = before - *remaining;
+            let extra = sb - decrease;
+            if extra > 24 && angle.itheta != 16384 {
+                mb += extra - 24;
+            }
+            if self.extra {
+                mb = mb.min((*remaining).max(0));
+            }
+            let decoded = self.decode_one(
+                band, n, mb, mid_xb, blocks, self.tf_change[band], 1.0, mid_fill,
+                folding, remaining,
+            );
+            x = decoded.0;
+            xmask = decoded.1;
+            fold_output = decoded.2;
+        }
+        let xy: f32 = x.iter().zip(y.iter()).map(|(a, b)| a * b).sum();
+        let yy: f32 = y.iter().map(|v| v * v).sum();
+        let el = angle.mid * angle.mid + yy - 2.0 * angle.mid * xy;
+        let er = angle.mid * angle.mid + yy + 2.0 * angle.mid * xy;
+        let (left, mut right) = if el < 0.0006 || er < 0.0006 {
+            // The mid-only fallback is the stable limit of the two equations.
+            (x.clone(), x.clone())
+        } else {
+            let mut l = vec![0.0; n];
+            let mut r = vec![0.0; n];
+            for j in 0..n {
+                l[j] = (angle.mid * x[j] - y[j]) / el.sqrt();
+                r[j] = (angle.mid * x[j] + y[j]) / er.sqrt();
+            }
+            (l, r)
+        };
+        if angle.inv {
+            for v in &mut right {
+                *v = -*v;
+            }
+        }
+        let mask = xmask | ymask;
+        (left, right, mask, fold_output)
+    }
+}
+
+fn normal_costs(level: i32, band: usize) -> (Vec<i32>, usize) {
+    let (list, q) = cost_list(level, band);
+    let mut costs = Vec::with_capacity(list.len());
+    costs.push(q as i32);
+    for q in 1..=q {
+        costs.push(list[q] as i32 + 1);
+    }
+    (costs, q)
+}
+
+fn extra_cost_list(level: i32) -> (Vec<i32>, usize) {
+    const L_M1: &[i32] = &[40, 27, 46, 60, 71, 80, 88, 95, 101, 106, 111, 115, 119, 123, 126, 129, 132, 137, 142, 147, 151, 154, 158, 161, 164, 169, 174, 179, 183, 186, 190, 193, 196, 201, 206, 211, 215, 218, 222, 225, 228];
+    const L_0: &[i32] = &[19, 35, 62, 84, 102, 119, 133, 146, 158, 168, 178, 187, 195, 203, 210, 217, 223, 235, 246, 255];
+    const L_1: &[i32] = &[10, 43, 78, 108, 134, 158, 180, 201, 220, 237, 254];
+    const L_2: &[i32] = &[7, 51, 94, 132, 166, 198, 228, 256];
+    const L_3: &[i32] = &[5, 59, 110, 156, 198, 238];
+    let list = match level {
+        -1 => L_M1,
+        0 => L_0,
+        1 => L_1,
+        2 => L_2,
+        _ => L_3,
+    };
+    (list.to_vec(), list[0] as usize)
+}
+
+fn cost_at(list: &[i32], q: usize) -> i32 {
+    if q == 0 { 0 } else { list[q] }
+}
+
+fn choose_cost(list: &[i32], budget: i32) -> usize {
+    let qmax = list.len() - 1;
+    if qmax == 0 {
+        return 0;
+    }
+    let mut hi = qmax;
+    for q in 1..=qmax {
+        if cost_at(list, q) >= budget {
+            hi = q;
+            break;
+        }
+    }
+    let lo = hi - 1;
+    if budget - cost_at(list, lo) <= cost_at(list, hi) - budget {
+        lo
+    } else {
+        hi
+    }
+}
+
+fn decode_cube_vector(rd: &mut RangeDecoder, n: usize, r: i32, k: i32) -> Vec<i32> {
+    let face = rd.decode_uint(n as u32) as usize;
+    let negative = rd.bits(1) != 0;
+    let mut values = vec![0i32; n];
+    for j in 0..n {
+        if j != face {
+            values[j] = 1 + 2 * rd.bits(r as u32) as i32 - k;
+        }
+    }
+    values[face] = if negative { -k } else { k };
+    values
+}
+
+fn normalize_to_gain(x: &mut [f32], gain: f32) {
+    let energy: f32 = x.iter().map(|v| v * v).sum();
+    let scale = if energy > 0.0 { gain / energy.sqrt() } else { 0.0 };
+    for v in x {
+        *v *= scale;
+    }
+}
+
+fn spread_existing(x: &mut [f32], blocks: usize, spread: usize, k: usize) {
+    if spread == 0 || blocks <= 1 || x.is_empty() {
+        return;
+    }
+    // A zero-pulse shape has no PVQ rotation in the base format. Keeping the
+    // samples in place here also preserves the folding path exactly.
+    let _ = (blocks, spread, k);
+}
+
+fn merge_fill_pairs(fill: u32) -> u32 {
+    let mut out = 0u32;
+    for m in 0..16 {
+        let a = (fill >> (2 * m)) & 1;
+        let b = (fill >> (2 * m + 1)) & 1;
+        out |= (a | b) << m;
+    }
+    out
+}
+
+fn spread_fill_pairs(fill: u32) -> u32 {
+    let mut out = 0u32;
+    for m in 0..16 {
+        let bit = (fill >> m) & 1;
+        out |= bit << (2 * m);
+        out |= bit << (2 * m + 1);
+    }
+    out
+}
+
+fn haar(x: &mut [f32], size: usize, stride: usize) {
+    if stride == 0 || size < 2 {
+        return;
+    }
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    for o in 0..stride {
+        for j in 0..size / 2 {
+            let a = stride * 2 * j + o;
+            let b = stride * (2 * j + 1) + o;
+            if b >= x.len() {
+                continue;
+            }
+            let u = x[a];
+            let v = x[b];
+            x[a] = (u + v) * inv_sqrt2;
+            x[b] = (u - v) * inv_sqrt2;
+        }
+    }
+}
+
+fn interleave_order(stride: usize) -> Vec<usize> {
+    match stride {
+        2 => vec![1, 0],
+        4 => vec![3, 0, 2, 1],
+        8 => vec![7, 0, 4, 3, 6, 1, 5, 2],
+        16 => vec![15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5],
+        _ => (0..stride).collect(),
+    }
+}
+
+fn reorder(x: &mut [f32], stride: usize, run: usize, special_order: bool, forward: bool) {
+    if stride == 0 || run == 0 || stride * run != x.len() {
+        return;
+    }
+    let order = if special_order {
+        interleave_order(stride)
+    } else {
+        (0..stride).collect()
+    };
+    let old = x.to_vec();
+    for s in 0..stride {
+        for j in 0..run {
+            if forward {
+                x[order[s] * run + j] = old[j * stride + s];
+            } else {
+                x[j * stride + s] = old[order[s] * run + j];
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decode_bands(
+    rd: &mut RangeDecoder,
+    allocation: &Allocation,
+    lm: usize,
+    channels: usize,
+    start: usize,
+    end: usize,
+    transient: bool,
+    spread: usize,
+    tf_change: [i32; 21],
+    total8: i32,
+    phase_inversion_disabled: bool,
+    seed: u32,
+) -> ([Vec<f32>; 2], [[u32; 21]; 2], u32) {
+    decode_bands_impl(
+        rd, allocation, lm, channels, start, end, transient, spread, tf_change,
+        total8, phase_inversion_disabled, seed, None, 0, [0; 21], false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
+    rd: &'a mut RangeDecoder<'b>,
+    allocation: &Allocation,
+    lm: usize,
+    channels: usize,
+    start: usize,
+    end: usize,
+    transient: bool,
+    spread: usize,
+    tf_change: [i32; 21],
+    total8: i32,
+    phase_inversion_disabled: bool,
+    seed: u32,
+    xr: Option<&'a mut RangeDecoder<'c>>,
+    x_total: i32,
+    x_bits: [i32; 21],
+    extra: bool,
+) -> ([Vec<f32>; 2], [[u32; 21]; 2], u32) {
+    let m = 1usize << lm;
+    let blocks = if transient { m } else { 1 };
+    let mut ctx = BandContext {
+        rd,
+        lm,
+        m,
+        start,
+        coded: allocation.coded,
+        blocks,
+        spread,
+        tf_change,
+        intensity: allocation.intensity,
+        dual: allocation.dual,
+        phase_inversion_disabled,
+        total8,
+        balance: allocation.balance,
+        seed,
+        fold: [vec![0.0; if extra { 240 * m } else { 120 * m }], vec![0.0; if extra { 240 * m } else { 120 * m }]],
+        masks: [[0; 21]; 2],
+        source: 0,
+        may_move: true,
+        pulse_bits: allocation.pulse_bits,
+        caps: allocation.caps,
+        xr,
+        x_total,
+        x_bits,
+        x_balance: 0,
+        last_xt: 0,
+        extra,
+    };
+    let spectrum_len = if extra { 240 * m } else { 120 * m };
+    let mut spectrum: [Vec<f32>; 2] = [vec![0.0; spectrum_len], vec![0.0; spectrum_len]];
+
+    for i in start..end {
+        let n = if ctx.extra {
+            10 * m
+        } else {
+            (BAND_EDGES[i + 1] - BAND_EDGES[i]) * m
+        };
+        let t = ctx.rd.tell_frac() as i32;
+        if i > start {
+            ctx.balance -= t;
+        }
+        let mut remaining = ctx.total8 - t - 1;
+        let mut b = if i < ctx.coded {
+            let div = (ctx.coded - i).min(3) as i32;
+            let value = ctx.pulse_bits[i] + ctx.balance / div;
+            let upper = (ctx.total8 - t - 1 + 1).min(16383).max(0);
+            value.max(0).min(upper)
+        } else {
+            0
+        };
+        let p = ctx.position(i);
+        if (p >= n || i == start + 1) && (ctx.may_move || ctx.source == 0) {
+            ctx.source = i;
+        }
+
+        // RFC 8251 hybrid second-band folding.
+        if !ctx.extra && i == start + 1 {
+            let n1 = (BAND_EDGES[i] - BAND_EDGES[i - 1]) * m;
+            let n2 = n;
+            if n1 != n2 && 2 * n1 >= n2 {
+                let from = 2 * n1 - n2;
+                for c in 0..2 {
+                    if c == 1 && !ctx.dual {
+                        continue;
+                    }
+                    let tmp = ctx.fold[c][from..n1].to_vec();
+                    let count = (n2 - n1).min(tmp.len());
+                    ctx.fold[c][n1..n1 + count].copy_from_slice(&tmp[..count]);
+                }
+            }
+        }
+
+        let mut folding: [Option<Vec<f32>>; 2] = [None, None];
+        let mut fills = [0u32; 2];
+        let folding_enabled = ctx.source > 0
+            && (ctx.spread != 3 || ctx.blocks > 1 || ctx.tf_change[i] < 0);
+        if folding_enabled {
+            let from = ctx.position(ctx.source).saturating_sub(n);
+            let mut first = ctx.source.saturating_sub(1).max(start);
+            while first > start && ctx.position(first) > from {
+                first -= 1;
+            }
+            let mut last = ctx.source;
+            while last < i && ctx.position(last) < from + n {
+                last += 1;
+            }
+            for c in 0..channels {
+                let mut fill = 0u32;
+                for mask_band in first..last {
+                    fill |= ctx.masks[c][mask_band];
+                }
+                fills[c] = fill;
+                if from + n <= ctx.fold[c].len() {
+                    folding[c] = Some(ctx.fold[c][from..from + n].to_vec());
+                }
+            }
+        } else {
+            let all = if ctx.blocks >= 32 { u32::MAX } else { (1u32 << ctx.blocks) - 1 };
+            fills = [all, all];
+        }
+
+        if ctx.dual && i == ctx.intensity {
+            ctx.dual = false;
+            let upto = ctx.position(i).min(ctx.fold[0].len()).min(ctx.fold[1].len());
+            for j in 0..upto {
+                ctx.fold[0][j] = 0.5 * (ctx.fold[0][j] + ctx.fold[1][j]);
+            }
+        }
+
+        let mut xb = 0i32;
+        if let Some(x) = ctx.xr.as_deref_mut() {
+            let xt = x.tell_frac() as i32;
+            if i > start {
+                ctx.x_balance += ctx.x_bits[i - 1] - (xt - ctx.last_xt);
+            }
+            ctx.last_xt = xt;
+            if i < ctx.coded {
+                let div = (ctx.coded - i).min(3) as i32;
+                xb = (ctx.x_total - xt).min(ctx.x_bits[i] + ctx.x_balance / div).clamp(0, 16383);
+            }
+        }
+        let (left, right, mask, fold_output) = if ctx.dual {
+            // Dual stereo is handled below as two independent channels. This
+            // branch is replaced immediately; it only keeps the types simple.
+            (Vec::new(), Vec::new(), 0, Vec::new())
+        } else if channels == 2 {
+            let both_fill = fills[0] | fills[1];
+            ctx.decode_stereo(
+                i,
+                n,
+                b / 1,
+                xb,
+                ctx.blocks,
+                both_fill,
+                folding[0].as_deref(),
+                &mut remaining,
+            )
+        } else {
+            let (x, mask, fold) = ctx.decode_one(
+                i,
+                n,
+                b,
+                xb,
+                ctx.blocks,
+                ctx.tf_change[i],
+                1.0,
+                fills[0],
+                folding[0].as_deref(),
+                &mut remaining,
+            );
+            (x, Vec::new(), mask, fold)
+        };
+
+        if ctx.dual {
+            let bhalf = b / 2;
+            for c in 0..channels {
+                let (x, mask, fold) = ctx.decode_one(
+                    i,
+                    n,
+                    bhalf,
+                    xb / 2,
+                    ctx.blocks,
+                    ctx.tf_change[i],
+                    1.0,
+                    fills[c],
+                    folding[c].as_deref(),
+                    &mut remaining,
+                );
+                let at = ctx.position(i);
+                if i + 1 != end && at + n <= ctx.fold[c].len() {
+                    ctx.fold[c][at..at + n].copy_from_slice(&fold);
+                }
+                ctx.masks[c][i] = mask;
+                let spec_at = if ctx.extra { (100 + 10 * i) * m } else { BAND_EDGES[i] * m };
+                spectrum[c][spec_at..spec_at + n].copy_from_slice(&x);
+            }
+        } else {
+            let fold_at = ctx.position(i);
+            if i + 1 != end && fold_at + n <= ctx.fold[0].len() {
+                ctx.fold[0][fold_at..fold_at + n].copy_from_slice(&fold_output);
+            }
+            ctx.masks[0][i] = mask;
+            ctx.masks[1][i] = mask;
+            let at = if ctx.extra { (100 + 10 * i) * m } else { BAND_EDGES[i] * m };
+            spectrum[0][at..at + n].copy_from_slice(&left);
+            if channels == 2 {
+                spectrum[1][at..at + n].copy_from_slice(&right);
+            } else {
+                spectrum[1].fill(0.0);
+            }
+        }
+        ctx.balance += ctx.pulse_bits[i] + t;
+        ctx.may_move = b > 8 * n as i32;
+        b = 0;
+        let _ = b;
+    }
+    (spectrum, ctx.masks, ctx.seed)
+}

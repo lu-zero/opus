@@ -1,0 +1,22 @@
+[package]
+name = "av-opus"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Luca Barbato <lu_zero@gentoo.org>"]
+description = "Pure-Rust Opus decoder implemented from the Opus specifications"
+repository = "https://github.com/rust-av/opus"
+readme = "README.md"
+keywords = ["opus", "audio", "codec", "decoder"]
+categories = ["multimedia::audio", "multimedia::encoding"]
+
+[lib]
+name = "av_opus"
+path = "src/lib.rs"
+
+# Separate workspace: this crate must not be part of the parent repository's
+# workspace or read the parent crate's code.
+[workspace]
+
+[profile.test]
+opt-level = 2
