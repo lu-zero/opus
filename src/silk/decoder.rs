@@ -27,7 +27,7 @@ const MIN_DELTA_GAIN_QUANT: i32 = -4;
 /// `(MIN_QGAIN_DB * 128) / 6 + 16 * 128`
 const OFFSET_QGAIN: i32 = 2090;
 /// `(65536 * (((MAX_QGAIN_DB - MIN_QGAIN_DB) * 128) / 6)) / (N_LEVELS_QGAIN - 1)`
-const INV_SCALE_Q16: i32 = 1907817;
+const INV_SCALE_Q16: i32 = 1907825;
 const QUANT_LEVEL_ADJUST_Q10: i32 = 80;
 
 const TYPE_NO_VOICE_ACTIVITY: i32 = 0;
@@ -698,7 +698,10 @@ impl Silk {
                     {
                         chunk[1] = s as f32 * (1.0 / 32768.0);
                     }
-                } else if stereo_to_mono {
+                } else if stereo_to_mono && i == 0 {
+                    // Only the first SILK frame of a stereo->mono
+                    // transition uses the side resampler (libopus updates
+                    // nChannelsInternal after the first silk_Decode call).
                     let len = self.ch[0].frame_length;
                     self.ch[1].resampler.resample(
                         &mut resample_tmp,
@@ -2507,7 +2510,9 @@ impl ChannelState {
                     // Make slope 4x steeper to avoid missing onsets after DTX.
                     slope_q16 = lshift32(slope_q16, 2);
                     for f in frame[..length].iter_mut() {
-                        *f = smulwb(gain_q16, *f as i32) as i16;
+                        // The spec limits the scaled sample (libopus wraps it
+                        // because the gain can be slightly above 1).
+                        *f = sat16(smulwb(gain_q16, *f as i32));
                         gain_q16 += slope_q16;
                         if gain_q16 > (1i32 << 16) {
                             break;
@@ -2762,5 +2767,210 @@ mod rvv_tests {
              rvv {rvv_ns:7.3} ns/sample  speedup {:.2}x",
             scalar_ns / rvv_ns
         );
+    }
+}
+
+#[cfg(test)]
+mod spec_tests {
+    use super::*;
+
+    /// Independent model of the stereo mix from 03-synthesis.md section 3,
+    /// including the 16-bit wrap of the weight difference and of the ramped
+    /// weights when they are used.
+    fn stereo_reference(
+        state: &mut StereoState,
+        x1: &mut [i16],
+        x2: &mut [i16],
+        pred_q13: &[i32; 2],
+        fs_khz: usize,
+        frame_length: usize,
+    ) {
+        x1[0] = state.mid[0];
+        x1[1] = state.mid[1];
+        x2[0] = state.side[0];
+        x2[1] = state.side[1];
+        state.mid = [x1[frame_length], x1[frame_length + 1]];
+        state.side = [x2[frame_length], x2[frame_length + 1]];
+
+        let j_max = 8 * fs_khz;
+        let denom = (1 << 16) / j_max as i32;
+        let wrap16 = |v: i32| v as i16 as i32;
+        let mut p0 = state.pred_prev_q13[0] as i32;
+        let mut p1 = state.pred_prev_q13[1] as i32;
+        let step0 =
+            (wrap16(pred_q13[0] - state.pred_prev_q13[0] as i32) * wrap16(denom) + (1 << 15)) >> 16;
+        let step1 =
+            (wrap16(pred_q13[1] - state.pred_prev_q13[1] as i32) * wrap16(denom) + (1 << 15)) >> 16;
+
+        for n in 0..frame_length {
+            if n < j_max {
+                p0 += step0;
+                p1 += step1;
+            } else if n == j_max {
+                p0 = pred_q13[0];
+                p1 = pred_q13[1];
+            }
+            let w0 = p0 as i16 as i32;
+            let w1 = p1 as i16 as i32;
+            let t = (x1[n] as i32 + x1[n + 2] as i32 + ((x1[n + 1] as i32) << 1)) << 9;
+            let s = (((x2[n + 1] as i32) << 8) as i64
+                + ((t as i64 * w0 as i64) >> 16)
+                + ((((x1[n + 1] as i32) << 11) as i64 * w1 as i64) >> 16))
+                as i32;
+            x2[n + 1] = sat16((s + (1 << 7)) >> 8);
+        }
+        state.pred_prev_q13 = [pred_q13[0] as i16, pred_q13[1] as i16];
+        for n in 0..frame_length {
+            let sum = x1[n + 1] as i32 + x2[n + 1] as i32;
+            let diff = x1[n + 1] as i32 - x2[n + 1] as i32;
+            x1[n + 1] = sat16(sum);
+            x2[n + 1] = sat16(diff);
+        }
+    }
+
+    #[test]
+    fn stereo_mix_wraps_weights_to_16_bits() {
+        let cases: [([i16; 2], [i32; 2], usize, i16); 4] = [
+            ([0, 0], [3000, -2000], 16, 1000),
+            // W - V overflows 16 bits: the reference wraps the difference.
+            ([32767, 0], [-32768, 0], 16, 1000),
+            ([-32768, 0], [32767, 0], 8, 500),
+            ([30000, -30000], [-30000, 30001], 12, -777),
+        ];
+        for (prev, pred, fs_khz, level) in cases {
+            let frame_length = 8 * fs_khz * 3;
+            let state = StereoState {
+                pred_prev_q13: prev,
+                mid: [11, -13],
+                side: [-5, 7],
+            };
+            let x1: Vec<i16> = (0..frame_length + 2)
+                .map(|i| {
+                    if i == 1 {
+                        30000
+                    } else {
+                        (i as i16 % 17) * 13 - 100
+                    }
+                })
+                .collect();
+            let x2: Vec<i16> = (0..frame_length + 2)
+                .map(|i| level.wrapping_add(i as i16 * 7))
+                .collect();
+
+            let mut got_state = state;
+            let mut got_x1 = x1.clone();
+            let mut got_x2 = x2.clone();
+            stereo_ms_to_lr(
+                &mut got_state,
+                &mut got_x1,
+                &mut got_x2,
+                &pred,
+                fs_khz,
+                frame_length,
+            );
+
+            let mut ref_state = state;
+            let mut ref_x1 = x1;
+            let mut ref_x2 = x2;
+            stereo_reference(
+                &mut ref_state,
+                &mut ref_x1,
+                &mut ref_x2,
+                &pred,
+                fs_khz,
+                frame_length,
+            );
+
+            assert_eq!(got_x1, ref_x1, "left {prev:?} {pred:?}");
+            assert_eq!(got_x2, ref_x2, "right {prev:?} {pred:?}");
+            assert_eq!(got_state.pred_prev_q13, ref_state.pred_prev_q13);
+        }
+    }
+
+    #[test]
+    fn lpc_prediction_is_limited_to_28_bits_before_the_shift() {
+        // lim32 on the prediction happens before the shift by 4: the maximum
+        // is (2^27 - 1) * 16 = 2147483632.
+        assert_eq!(lshift_sat32((1 << 27) - 1, 4), 2_147_483_632);
+        assert_eq!(lshift_sat32(1 << 27, 4), 2_147_483_632);
+        assert_eq!(lshift_sat32(i32::MAX, 4), 2_147_483_632);
+        assert_eq!(lshift_sat32(-(1 << 27), 4), i32::MIN);
+        assert_eq!(lshift_sat32(i32::MIN, 4), i32::MIN);
+        assert_eq!(lshift_sat32(0, 4), 0);
+    }
+
+    #[test]
+    fn fade_in_limits_instead_of_wrapping() {
+        let mut ch = ChannelState::new();
+        ch.loss_cnt = 0;
+        ch.plc.last_frame_lost = true;
+
+        // A block whose energy and ratio to the previous concealed block make
+        // sqrt_approx return 65744 / 65536 > 1.
+        let mut frame = [0i16; 160];
+        frame[0] = -32768;
+        frame[1] = 2897;
+        let (energy, shift) = sum_sqr_shift(&frame);
+        assert_eq!((energy, shift), (270_533_608, 2));
+        ch.plc.conc_energy = energy - 1;
+        ch.plc.conc_energy_shift = shift;
+
+        ch.plc_glue_frames(&mut frame, 160);
+
+        // libopus would wrap -32872 to 32664; the spec limits to -32768.
+        assert_eq!(frame[0], -32768);
+        assert!(frame.iter().all(|&v| v != 32664));
+    }
+
+    #[test]
+    fn plc_and_cng_reset_when_the_channel_next_uses_a_new_rate() {
+        let mut ch = ChannelState::new();
+        ch.set_fs(8, 48000, 2);
+        // Simulate state from a previous 8 kHz decode.
+        ch.plc.fs_khz = 8;
+        ch.cng.fs_khz = 8;
+        ch.cng.rand_seed = 12345;
+        ch.plc.pitch_l_q8 = 4321;
+
+        // The packet rate changes, but this channel has not decoded or
+        // concealed at the new rate yet: the PLC/CNG state is not reset.
+        ch.set_fs(16, 48000, 4);
+        assert_eq!(ch.plc.fs_khz, 8);
+        assert_eq!(ch.cng.fs_khz, 8);
+        assert_eq!(ch.cng.rand_seed, 12345);
+        assert_eq!(ch.plc.pitch_l_q8, 4321);
+
+        // Next decode: both PLC and CNG reset to the new rate.
+        let mut ctrl = DecoderControl::default();
+        ctrl.gains_q16 = [65536; MAX_NB_SUBFR];
+        let mut frame = [0i16; 320];
+        ch.plc(&mut ctrl, &mut frame, false, None, false);
+        ch.cng(&ctrl, &mut frame, 320);
+        assert_eq!(ch.plc.fs_khz, 16);
+        assert_eq!(ch.cng.fs_khz, 16);
+        assert_eq!(ch.cng.rand_seed, 3176576);
+    }
+
+    #[test]
+    fn cng_clears_only_the_oldest_lpc_order_values_of_its_filter_memory() {
+        let mut ch = ChannelState::new();
+        ch.fs_khz = 8;
+        ch.lpc_order = 10;
+        ch.nb_subfr = 4;
+        ch.subfr_length = 40;
+        ch.cng.fs_khz = 8;
+        ch.prev_signal_type = TYPE_NO_VOICE_ACTIVITY;
+        ch.loss_cnt = 0;
+        for (i, v) in ch.cng.synth_state.iter_mut().enumerate() {
+            *v = i as i32 + 1;
+        }
+        let mut ctrl = DecoderControl::default();
+        ctrl.gains_q16 = [65536; MAX_NB_SUBFR];
+        let mut frame = [0i16; 160];
+        ch.cng(&ctrl, &mut frame, 160);
+        // For d = 10, the first ten values (oldest) are cleared and the six
+        // newest stay.
+        assert_eq!(&ch.cng.synth_state[..10], &[0i32; 10]);
+        assert_eq!(&ch.cng.synth_state[10..], &[11, 12, 13, 14, 15, 16]);
     }
 }

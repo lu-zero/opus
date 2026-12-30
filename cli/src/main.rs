@@ -586,33 +586,22 @@ fn dred(args: Dred) -> Result<(), Box<dyn Error>> {
                 continue;
             }
         };
-        let mut iter = packet.extensions();
-        loop {
-            match iter.find(opus::dred::DRED_EXTENSION_ID) {
-                Ok(Some(ext)) => match opus::dred::parse(ext.data) {
-                    Ok(dred) => {
-                        found += 1;
-                        writeln!(
-                            out,
-                            "{index}: frame {} offset {} (2.5 ms) latents {} state_hash {:016x} latent_hash {:016x}",
-                            ext.frame,
-                            dred.offset,
-                            dred.nb_latents,
-                            hash_f32(&dred.state),
-                            hash_f32(&dred.latents[..dred.nb_latents].concat()),
-                        )?;
-                    }
-                    Err(error) => {
-                        errors += 1;
-                        writeln!(out, "{index}: frame {} DRED error: {error}", ext.frame)?;
-                    }
-                },
-                Ok(None) => break,
-                Err(error) => {
-                    errors += 1;
-                    writeln!(out, "{index}: extension error: {error}")?;
-                    break;
-                }
+        match opus::dred::parse_packet(&packet) {
+            Ok(Some(dred)) => {
+                found += 1;
+                writeln!(
+                    out,
+                    "{index}: offset {} (2.5 ms) latents {} state_hash {:016x} latent_hash {:016x}",
+                    dred.offset,
+                    dred.nb_latents,
+                    hash_f32(&dred.state),
+                    hash_f32(&dred.latents[..dred.nb_latents].concat()),
+                )?;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                errors += 1;
+                writeln!(out, "{index}: DRED error: {error}")?;
             }
         }
         index += 1;

@@ -6,7 +6,10 @@
  * Actions file: one byte per packet:
  *   0 = decode, 1 = drop (packet loss / PLC), 2 = decode in-band FEC with
  *   H = the packet's own duration, 3 = reset the decoder state,
- *   4 = decode in-band FEC with H = the last decoded duration.
+ *   4 = decode in-band FEC with H = the last decoded duration,
+ *   5 = decode in-band FEC with H = twice the packet duration (capped 120 ms),
+ *   6 = decode in-band FEC with H = half the packet duration (rounded down to
+ *       2.5 ms).
  * Output: repeated [u32 LE samples][i16 interleaved PCM].
  *
  * Usage: opus_ref_loss <channels> <rate> <output.pcm> <actions> [gain]
@@ -72,6 +75,15 @@ int main(int argc, char **argv) {
             n = opus_decode(dec, pkt, (opus_int32)len, pcm, fs, 1);
         } else if (action == 4) {
             n = opus_decode(dec, pkt, (opus_int32)len, pcm, last_samples, 1);
+        } else if (action == 5) {
+            int fs = opus_packet_get_nb_samples(pkt, (opus_int32)len, rate);
+            int h = fs * 2 > 5760 ? 5760 : fs * 2;
+            n = opus_decode(dec, pkt, (opus_int32)len, pcm, h, 1);
+        } else if (action == 6) {
+            int fs = opus_packet_get_nb_samples(pkt, (opus_int32)len, rate);
+            int u = rate / 400;
+            int h = (fs / 2) / u * u;
+            n = opus_decode(dec, pkt, (opus_int32)len, pcm, h, 1);
         } else if (action == 3) {
             opus_decoder_ctl(dec, OPUS_RESET_STATE);
         } else {
@@ -81,7 +93,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "decode error %d\n", n);
             return 1;
         }
-        if (action == 0 || action == 2 || action == 4) {
+        if (action == 0 || action == 2 || action == 4 || action == 5 || action == 6) {
             last_samples = n;
         }
         if (action != 3) {

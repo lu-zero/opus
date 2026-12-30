@@ -21,6 +21,8 @@
 //! like `dred_ec_decode()` in libopus `dnn/dred_decoder.c`.
 
 use crate::error::{Error, Result};
+use crate::extensions::Extension;
+use crate::packet::Packet;
 use crate::range::RangeDecoder;
 
 /// Extension ID carrying DRED data (`DRED_EXTENSION_ID`).
@@ -76,6 +78,56 @@ pub struct DredPayload {
 /// (1.04 s of redundancy), with the offset relative to the packet itself.
 pub fn parse(data: &[u8]) -> Result<DredPayload> {
     parse_with_limits(data, MAX_FRAMES, 0)
+}
+
+/// Find the DRED extension entry of a packet.
+///
+/// Walks the extension container in order and returns the first ID 126 entry
+/// that is longer than two bytes and starts with the experimental prefix
+/// `'D'` and version 12.  Wrong-version or too-short ID 126 entries are
+/// ignored and the search continues.  A malformed extension area before a
+/// usable entry is an error.
+pub fn find_extension<'a>(packet: &'a Packet<'a>) -> Result<Option<Extension<'a>>> {
+    let mut iter = packet.extensions();
+    loop {
+        let ext = match iter.find(DRED_EXTENSION_ID)? {
+            Some(ext) => ext,
+            None => return Ok(None),
+        };
+        if ext.data.len() > 2
+            && ext.data[0] == EXPERIMENTAL_PREFIX
+            && ext.data[1] == DRED_EXPERIMENTAL_VERSION
+        {
+            return Ok(Some(ext));
+        }
+    }
+}
+
+/// Find and decode the DRED payload of a parsed packet.
+///
+/// The frame position of the extension is added to the decoded offset
+/// (`offset = 16 - position - extra + frame_offset`), like the reference
+/// `dred_find_payload()` does.  Returns `Ok(None)` when the packet has no
+/// DRED payload.  The payload is decoded up to the format maximum (1.04 s).
+pub fn parse_packet(packet: &Packet) -> Result<Option<DredPayload>> {
+    parse_packet_with_limits(packet, MAX_FRAMES)
+}
+
+/// Like [`parse_packet`], capping the redundancy to `max_dred_features`
+/// frames of 10 ms.
+pub fn parse_packet_with_limits(
+    packet: &Packet,
+    max_dred_features: u32,
+) -> Result<Option<DredPayload>> {
+    match find_extension(packet)? {
+        Some(ext) => {
+            // One 2.5 ms unit is 120 samples at 48 kHz.
+            let frame_offset =
+                ext.frame as i32 * (packet.frame_duration().samples_48k() / 120) as i32;
+            parse_with_limits(ext.data, max_dred_features, frame_offset).map(Some)
+        }
+        None => Ok(None),
+    }
 }
 
 /// Like [`parse`], with the duration cap and frame position used by the
@@ -1144,6 +1196,61 @@ mod tests {
             .expect("packet has a DRED extension")
             .data
             .to_vec()
+    }
+
+    fn packet_with_padding(area: &[u8], frames: u8) -> Vec<u8> {
+        // Code 3, padding, no frame bytes, 20 ms SILK NB frames (TOC 0x0b).
+        let mut p = vec![0x0bu8, 0x40 | frames, area.len() as u8];
+        p.extend_from_slice(area);
+        p
+    }
+
+    #[test]
+    fn parse_packet_finds_the_payload() {
+        let packet = hex(DRED_PACKET_HEX);
+        let p = Packet::parse(&packet).unwrap();
+        let dred = parse_packet(&p).unwrap().expect("packet has DRED");
+        assert_eq!(dred.offset, EXPECTED_OFFSET);
+        assert_eq!(dred.nb_latents, EXPECTED_NB_LATENTS);
+        assert_eq!(hash_floats(&dred.state), EXPECTED_STATE_HASH);
+        assert_eq!(
+            hash_floats(&dred.latents[..dred.nb_latents].concat()),
+            EXPECTED_LATENTS_HASH
+        );
+    }
+
+    #[test]
+    fn parse_packet_ignores_wrong_version_and_adds_frame_offset() {
+        let payload = payload_of(DRED_PACKET_HEX);
+        assert_eq!(&payload[..2], b"D\x0c");
+
+        // A 20 ms frame is 8 units of 2.5 ms.
+        let good = {
+            let mut area = vec![0xfcu8];
+            area.extend_from_slice(&payload);
+            area
+        };
+        // Wrong version first (framed with L=1 so the area continues), then
+        // a good entry in frame 1 of a two-frame packet.
+        let mut area = vec![0xfdu8, 2, b'D', 0x0b, 0x02];
+        area.extend_from_slice(&good);
+        let packet = packet_with_padding(&area, 2);
+        let p = Packet::parse(&packet).unwrap();
+        let dred = parse_packet(&p).unwrap().expect("second entry is DRED");
+        // The payload gives offset 10 in frame 0; frame 1 of a 20 ms packet
+        // adds 8 units of 2.5 ms.
+        assert_eq!(dred.offset, EXPECTED_OFFSET + 8);
+        assert_eq!(dred.nb_latents, EXPECTED_NB_LATENTS);
+
+        // No DRED entry at all.
+        let packet = packet_with_padding(&[0xfdu8, 2, b'D', 0x0b], 1);
+        let p = Packet::parse(&packet).unwrap();
+        assert!(parse_packet(&p).unwrap().is_none());
+
+        // A malformed extension area before a usable entry is an error.
+        let packet = packet_with_padding(&[0x81], 1);
+        let p = Packet::parse(&packet).unwrap();
+        assert_eq!(parse_packet(&p).unwrap_err(), Error::InvalidPacket);
     }
 
     #[test]

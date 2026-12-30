@@ -221,3 +221,74 @@ Reference data added: `tests/data/loss_fec_gain.{packets,actions}` and
 `tests/data/loss_fec_gain_ref.pcm` (generated with `tools/opus_ref_loss.c`
 from libopus, gain 512), checked by `tests/decoder_reference.rs` through the
 public i16 API (worst error 3 LSB over the whole stream).
+
+## SILK specs (docs/spec/silk/00-overview .. 04-plc, tables.json)
+
+Verdict: accurate and complete.  Checked against libopus 1.6.1-139
+(`silk/dec_API.c`, `decode_indices.c`, `decode_pulses.c`, `code_signs.c`,
+`decode_parameters.c`, `NLSF_decode.c`, `NLSF2A.c`, `LPC_fit.c`,
+`LPC_inv_pred_gain.c`, `gain_quant.c`, `stereo_decode_pred.c`,
+`stereo_MS_to_LR.c`, `decode_core.c`, `PLC.c`, `CNG.c`,
+`resampler*.c`).
+
+### The six port checks
+
+| # | Check | Port result |
+| --- | --- | --- |
+| 1 | Stereo weight ramp wraps W-V and the ramped weight to 16 bits | OK: `smulbb` truncates the difference to i16; `smlawb` truncates the running weight to i16 on each product (`src/silk/decoder.rs::stereo_ms_to_lr`). New test `spec_tests::stereo_mix_wraps_weights_to_16_bits` |
+| 2 | PLC/CNG state resets when the channel itself next decodes/conceals at a new rate, not when the packet changes rate | OK: `ChannelState::plc` and `ChannelState::cng` compare `self.fs_khz` with their own `fs_khz`; `set_fs` does not reset them. New test `spec_tests::plc_and_cng_reset_when_the_channel_next_uses_a_new_rate` |
+| 3 | Short-term prediction limited to 28 bits before shift by 4 (max 2147483632) | OK: `decode_core` uses `add_sat32(res, lshift_sat32(lpc_pred_q10, 4))`, `lshift_sat32` clamps to [-2^27, 2^27-1] before shifting. New test `spec_tests::lpc_prediction_is_limited_to_28_bits_before_the_shift` |
+| 4 | Same limit in concealment and comfort noise | OK: `plc_conceal` and `cng` both use `lshift_sat32(lpc_pred_q10, 4)` |
+| 5 | Fade-in after a loss: first gain can be slightly above 1; limit instead of wrap | **Was different**: the port wrapped like libopus (`as i16`). Changed to `sat16(smulwb(...))` in `plc_glue_frames`. New test `spec_tests::fade_in_limits_instead_of_wrapping` |
+| 6 | Good-frame noise filter memory clears only the first d of 16 values (six newest stay for NB/MB) | OK: `cng` clears `synth_state[..self.lpc_order]`. New test `spec_tests::cng_clears_only_the_oldest_lpc_order_values_of_its_filter_memory` |
+
+### Other findings
+
+* `INV_SCALE_Q16` in `src/silk/decoder.rs` was 1907817 instead of 1907825
+  (`65536 * (((88-2)*128)/6) / 63`).  The two values give the same result for
+  every gain index 0..63, but the constant was corrected to match the spec.
+* 08-plc section 1 correction: confirmed; our CELT (`last_duration`) and SILK
+  (`payload_ms`) concealment already cap each step to the last packet's frame
+  duration.
+* Multi-frame stereo-to-mono transitions: the spec says the side resampler is
+  used only for the first SILK frame of the transition.  Our port used it for
+  all SILK frames of the Opus frame; fixed (`stereo_to_mono && i == 0`).  The
+  output was already identical in the tested vectors, but the code now follows
+  the spec exactly.
+* Added `dred::find_extension`, `dred::parse_packet` and `parse_packet_with_limits`
+  implementing DRED payload discovery per `docs/spec/dred.md` section 1
+  (first ID 126 entry with `'D'` + version 12, frame offset added to the
+  offset); the CLI `dred` command uses it.
+
+### Ambiguities / prose suggestions sent to the author
+
+* 01-bitstream.md section 3: "side was not coded in frame i - 1" could mean
+  VAD 0; it means the mid-only flag was set (side was skipped).
+* 01-bitstream.md section 6 step 5: `sign_pdf[t]` reuses `t` from section 5
+  (the frame type symbol, 0..5); worth stating explicitly.
+* 00-overview.md section 3.1 vs 04-plc.md section 1: add a cross-reference that
+  PLC/CNG state resets are deferred until the channel next runs at the new
+  rate.
+* 03-synthesis.md section 2 step 3: clarify that Y includes the channel history
+  before the frame and the samples of this frame already decoded.
+* 03-synthesis.md section 3: say the running weight accumulates in 32 bits and
+  each product uses wrap16(weight); the stored previous weights are i16.
+* 03-synthesis.md section 4: note h has 8 samples of history before the frame
+  start (`RESAMPLER_ORDER_FIR_12`).
+* 04-plc.md section 5: clarify `(x[i]^2 + x[i+1]^2) >> s` is applied per pair
+  before summing.
+* dred.md / neural-plc.md:
+  - nn-layers.md section 2: `tanh`/`sigmoid` table is correct; the note that
+    ARM uses a coarse reciprocal is accurate (vec_neon.h uses `vrecpeq_f32`).
+  - neural-plc.md section 2 step 3: the residual-energy prose says "sum of
+    f[n]^2 for n = 16..78, plus 1e-9 * sum of a[k]^2"; the exact identity in
+    the reference is `residual_energy + 1e-9 * (1 + sum a[k]^2)` (the missing
+    `+1e-9` is negligible at this scale).  The early-stop formula matches.
+  - nn-layers.md section 4 describes the reference `DNNw` model-blob format,
+    while this crate uses its own `DREDAUD1` runtime blob
+    (`src/dred/audio_model.rs`); the reference format is still the right
+    target for a clean-room library-compatible implementation.
+* Verified DRED specs section 8 worked examples with the Rust decoder
+  (L, offset, available, silent end) and the sample-feature hashes; the DRED
+  audio reference tests pass with the model blob (features max 3.6e-7,
+  FARGAN exact, PLC 1600/1600 samples identical).

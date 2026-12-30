@@ -13,7 +13,8 @@
 //!
 //! The actions file has one byte per call: 0 = decode, 1 = loss (conceal),
 //! 2 = FEC with H = packet duration, 3 = reset, 4 = FEC with H = last
-//! duration.
+//! duration, 5 = FEC with H = twice the packet duration (capped at 120 ms),
+//! 6 = FEC with H = half the packet duration rounded down to 2.5 ms.
 
 use opus::packet::Packet;
 use opus::OpusDecoder;
@@ -59,11 +60,16 @@ fn loss_fec_gain_matches_libopus() {
             1 => dec
                 .decode_loss(&mut out[..last_samples * CHANNELS])
                 .unwrap_or_else(|e| panic!("call {call}: loss failed: {e}")),
-            2 | 4 => {
-                let h = if action == 2 {
-                    Packet::parse(packet).unwrap().duration_48k()
-                } else {
-                    last_samples
+            2 | 4 | 5 | 6 => {
+                let packet_samples = Packet::parse(packet).unwrap().duration_48k();
+                let h = match action {
+                    2 => packet_samples,
+                    4 => last_samples,
+                    5 => (packet_samples * 2).min(5760),
+                    _ => {
+                        let u = 48000 / 400;
+                        (packet_samples / 2) / u * u
+                    }
                 };
                 let n = dec
                     .decode(packet, &mut out[..h * CHANNELS], true)
