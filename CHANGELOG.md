@@ -3,7 +3,15 @@
 ## [0.1.1] - 2026-12-30
 
 - Documentation cleanup: tightened README.md, CONTRIBUTING.md, AGENTS.md and
-  NOTICE. No functional changes.
+  NOTICE.
+- Performance (same decoded output): cached FFT/MDCT/window/PVQ tables,
+  in-place mixed-radix FFT, pre/post-rotation inverse MDCT, table-based PVQ
+  unranking, fewer per-frame allocations, SILK resampler cleanup. Added
+  `examples/bench_packets.rs` and `examples/simd_verify.rs`.
+- Added aarch64 NEON kernels and RISC-V RVV 1.0 kernels (runtime AT_HWCAP
+  detection, scalar fallback) for PVQ scaling/rotation and NEON radix-2/4 FFT
+  combines, with bit-exactness tests.
+- Added `docs/EXPLICITIZE.md`.
 
 ## [0.1.0] - 2026-12-30
 

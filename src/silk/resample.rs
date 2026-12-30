@@ -12,6 +12,7 @@ pub struct Resampler {
     fo: u32,
     delay: usize,
     delay_line: Vec<i32>,
+    delay_pos: usize,
     // The doubled-rate signal and the recursive downsampler signal include
     // zero padding so that negative indices are well defined at the start.
     h_hist: Vec<i32>,
@@ -27,6 +28,7 @@ impl Resampler {
             fo: 0,
             delay: 0,
             delay_line: Vec::new(),
+            delay_pos: 0,
             h_hist: Vec::new(),
             y_hist: Vec::new(),
             up_state: [[0; 3]; 2],
@@ -46,6 +48,7 @@ impl Resampler {
         self.fo = fo;
         self.delay = delay(fs, fo);
         self.delay_line = vec![0; self.delay];
+        self.delay_pos = 0;
         self.h_hist = if fo > fs { vec![0; 8] } else { Vec::new() };
         let e = downsampler_shape(fs, fo)
             .map(|shape| shape.width())
@@ -72,25 +75,48 @@ impl Resampler {
         }
         if fo > fs {
             let base = self.h_hist.len();
+            self.h_hist.reserve(2 * delayed.len());
             for &x in &delayed {
                 Self::double_sample(&mut self.up_state, x, &mut self.h_hist);
             }
-            let n_out = delayed.len() * fo as usize / fs as usize;
+            let fo_usize = fo as usize;
+            let n_out = delayed.len() * fo_usize / fs as usize;
+            let mut frac_table = [0usize; 97];
+            for (rem, slot) in frac_table.iter_mut().enumerate().take(fo_usize) {
+                *slot = 12 * rem / fo_usize;
+            }
             let mut out = Vec::with_capacity(n_out);
-            for n in 0..n_out {
-                let numerator = 2 * n * fs as usize;
-                let j = numerator / fo as usize;
-                let rem = numerator % fo as usize;
-                let f = (12 * rem / fo as usize) as usize;
+            let mut j = 0usize;
+            let mut rem = 0usize;
+            let delta = 2 * fs as usize;
+            let h_hist = &self.h_hist;
+            for _ in 0..n_out {
+                let f = frac_table[rem];
+                let row_a = &super::tables::RESAMPLER_FRACTION[f];
+                let row_b = &super::tables::RESAMPLER_FRACTION[11 - f];
+                let idx = base + j;
+                // The zero-padded history has at least 8 samples before `base`.
+                let lo = idx - 8;
+                let hi = idx - 1;
                 let mut v = 0i64;
                 for k in 0..4 {
-                    let a = h_index(&self.h_hist, base, j as isize - 8 + k as isize);
-                    let b = h_index(&self.h_hist, base, j as isize - 1 - k as isize);
-                    v += self.h_hist[a] as i64 * super::tables::RESAMPLER_FRACTION[f][k] as i64;
-                    v +=
-                        self.h_hist[b] as i64 * super::tables::RESAMPLER_FRACTION[11 - f][k] as i64;
+                    v += h_hist[lo + k] as i64 * row_a[k] as i64;
+                    v += h_hist[hi - k] as i64 * row_b[k] as i64;
                 }
                 out.push(lim16(rnd64(v, 15) as i32));
+                rem += delta;
+                while rem >= fo_usize {
+                    rem -= fo_usize;
+                    j += 1;
+                }
+            }
+            // Only the last 8 doubled-rate samples are needed by the next
+            // frame's lookback window.
+            let keep = 8;
+            let end = self.h_hist.len();
+            if end > keep {
+                self.h_hist.copy_within(end - keep..end, 0);
+                self.h_hist.truncate(keep);
             }
             return out;
         }
@@ -108,30 +134,47 @@ impl Resampler {
             self.down_state[1] = mul16(z, recursive[1]);
             self.y_hist.push(y);
         }
-        let n_out = delayed.len() * fo as usize / fs as usize;
+        let fo_usize = fo as usize;
+        let fs_usize = fs as usize;
+        let n_out = delayed.len() * fo_usize / fs_usize;
         let mut out = Vec::with_capacity(n_out);
-        for n in 0..n_out {
-            let numerator = n * fs as usize;
-            let j = numerator / fo as usize;
-            let rem = numerator % fo as usize;
-            let f = (q * rem / fo as usize) as usize;
+        let mut j = 0usize;
+        let mut rem = 0usize;
+        let y_hist = &self.y_hist;
+        for _ in 0..n_out {
+            let f = q * rem / fo_usize;
             let mut v = 0i32;
             if q == 1 {
+                let row = shape.row(0);
                 for k in 0..e {
-                    let a = y_index(&self.y_hist, base, j as isize - 2 * e as isize + k as isize);
-                    let b = y_index(&self.y_hist, base, j as isize - 1 - k as isize);
-                    let sum = self.y_hist[a].wrapping_add(self.y_hist[b]);
-                    v = v.wrapping_add(mul16(sum, shape.row(0)[k]));
+                    let a = base + j - 2 * e + k;
+                    let b = base + j - 1 - k;
+                    let sum = y_hist[a].wrapping_add(y_hist[b]);
+                    v = v.wrapping_add(mul16(sum, row[k]));
                 }
             } else {
+                let row_f = shape.row(f);
+                let row_inv = shape.row(q - 1 - f);
                 for k in 0..e {
-                    let a = y_index(&self.y_hist, base, j as isize - 2 * e as isize + k as isize);
-                    let b = y_index(&self.y_hist, base, j as isize - 1 - k as isize);
-                    v = v.wrapping_add(mul16(self.y_hist[a], shape.row(f)[k]));
-                    v = v.wrapping_add(mul16(self.y_hist[b], shape.row(q - 1 - f)[k]));
+                    let a = base + j - 2 * e + k;
+                    let b = base + j - 1 - k;
+                    v = v.wrapping_add(mul16(y_hist[a], row_f[k]));
+                    v = v.wrapping_add(mul16(y_hist[b], row_inv[k]));
                 }
             }
             out.push(lim16(rnd(v, 6)));
+            rem += fs_usize;
+            while rem >= fo_usize {
+                rem -= fo_usize;
+                j += 1;
+            }
+        }
+        // Keep only the 2*E samples needed by the next frame's filter.
+        let keep = 2 * e;
+        let end = self.y_hist.len();
+        if end > keep {
+            self.y_hist.copy_within(end - keep..end, 0);
+            self.y_hist.truncate(keep);
         }
         out
     }
@@ -141,13 +184,20 @@ impl Resampler {
             return input.to_vec();
         }
         let mut out = Vec::with_capacity(input.len());
+        let d = self.delay;
         for &x in input {
-            out.push(self.delay_line.remove(0));
-            self.delay_line.push(x);
+            let v = self.delay_line[self.delay_pos];
+            self.delay_line[self.delay_pos] = x;
+            self.delay_pos += 1;
+            if self.delay_pos == d {
+                self.delay_pos = 0;
+            }
+            out.push(v);
         }
         out
     }
 
+    #[inline]
     fn double_sample(up_state: &mut [[i32; 3]; 2], x: i32, h: &mut Vec<i32>) {
         for g in 0..2 {
             let mut y = x << 10;
@@ -161,14 +211,6 @@ impl Resampler {
             h.push(lim16(rnd(y, 10)));
         }
     }
-}
-
-fn h_index(_hist: &[i32], base: usize, index: isize) -> usize {
-    (base as isize + index) as usize
-}
-
-fn y_index(_hist: &[i32], base: usize, index: isize) -> usize {
-    (base as isize + index) as usize
 }
 
 fn delay(fs: u32, fo: u32) -> usize {

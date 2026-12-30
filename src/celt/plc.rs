@@ -10,7 +10,7 @@ impl CeltDecoder {
         if !self.rebuild_tail {
             return;
         }
-        let w = super::pvq::window();
+        let w = super::pvq::window_ref();
         for c in 0..2 {
             let history = self.synth.history_slice(c);
             let z = self.synth.raw_tail[c];
@@ -291,7 +291,7 @@ fn autocorrelation(x: &[f32], order: usize) -> Vec<f32> {
 
 fn analysis_lpc(x: &[f32], order: usize) -> Vec<f32> {
     let mut windowed = x.to_vec();
-    let w = super::pvq::window();
+    let w = super::pvq::window_ref();
     for n in 0..120 {
         windowed[n] *= w[n];
         let at = windowed.len() - 1 - n;
@@ -384,7 +384,7 @@ fn extrapolate(
         s.fill(0.0);
     } else if s1 < s2 {
         let ratio = ((s1 + 1.0) / (s2 + 1.0)).sqrt();
-        let w = super::pvq::window();
+        let w = super::pvq::window_ref();
         for i in 0..lx {
             s[i] *= if i < 120 {
                 1.0 - w[i] * (1.0 - ratio)
@@ -398,7 +398,7 @@ fn extrapolate(
 }
 
 fn join_periodic(s: &mut [f32], state: &super::synth::SynthState, channel: usize) {
-    let w = super::pvq::window();
+    let w = super::pvq::window_ref();
     let history = state.history_slice(channel);
     let pf = state.post_previous;
     let mut extended = history.clone();

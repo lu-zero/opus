@@ -4,8 +4,8 @@ use crate::range::RangeDecoder;
 
 use super::alloc::Allocation;
 use super::pvq::{
-    collapse_mask, cost_list, decode_vector, integer_cosine, integer_log_ratio,
-    normalize_and_spread_with_k, pulses,
+    collapse_mask, cost_list, decode_vector, decode_vector_into, integer_cosine, integer_log_ratio,
+    normalize_and_spread_with_k, pulses, PVQ_MAX_N,
 };
 use super::tables::{BAND_EDGES, LOG_WIDTH};
 
@@ -108,12 +108,18 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         let original_tf = tf_change;
         let up = tf_change.max(0) as usize;
         let mut work_fill = fill;
-        let mut work_fold = folding.map(|x| x.to_vec());
         let mut work_blocks = blocks >> up.min(31);
         if work_blocks == 0 {
             work_blocks = 1;
         }
         let mut blk = (n / blocks.max(1)) << up;
+        let needs_fold_mutation =
+            folding.is_some() && (up > 0 || work_blocks > 1 || (tf_change < 0 && blk % 2 == 0));
+        let mut work_fold = if needs_fold_mutation {
+            folding.map(|x| x.to_vec())
+        } else {
+            None
+        };
 
         for k in 0..up {
             if let Some(x) = work_fold.as_mut() {
@@ -148,7 +154,7 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             self.lm as i32,
             gain,
             work_fill,
-            work_fold.as_deref(),
+            work_fold.as_deref().or(folding),
             remaining,
         );
         if work_blocks > 1 {
@@ -198,12 +204,14 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         if self.extra && budget > 24 * n as i32 + 27 + 8 + 8 * self.lm as i32 {
             return self.decode_cube_partition(n, budget, blocks, level, gain, remaining);
         }
-        let (list, qmax) = if self.extra {
-            extra_cost_list(level)
+        let list = if self.extra {
+            CostList::Extra(extra_cost_list(level))
         } else {
-            normal_costs(level, band)
+            let (data, _) = cost_list(level, band);
+            CostList::Normal(data)
         };
-        let split = level >= 0 && n > 2 && budget > cost_at(&list, qmax) + 11;
+        let qmax = list.len() - 1;
+        let split = level >= 0 && n > 2 && budget > list.cost_at(qmax) + 11;
         if split {
             let b0 = blocks;
             n /= 2;
@@ -329,12 +337,12 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         }
 
         let refinement_r = self.refinement_resolution(n, xb);
-        let mut q = choose_cost(&list, budget);
-        *remaining -= cost_at(&list, q);
+        let mut q = list.choose(budget);
+        *remaining -= list.cost_at(q);
         while *remaining < 0 && q > 0 {
-            *remaining += cost_at(&list, q);
+            *remaining += list.cost_at(q);
             q -= 1;
-            *remaining -= cost_at(&list, q);
+            *remaining -= list.cost_at(q);
         }
         if q == 0 && self.xr.is_some() && xb > 16 * n as i32 {
             return self.cube_vector(n, refinement_r, blocks, gain);
@@ -376,14 +384,23 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         }
 
         let k = pulses(q);
-        let mut y = decode_vector(self.rd, n, k);
-        if self.xr.is_some() && refinement_r >= 2 {
-            y = self.refine_vector(y, n, k, refinement_r);
+        if self.xr.is_some() {
+            let mut y = decode_vector(self.rd, n, k);
+            if refinement_r >= 2 {
+                y = self.refine_vector(y, n, k, refinement_r);
+            }
+            let mask = collapse_mask(&y, blocks);
+            let mut coefficients = vec![0.0; n];
+            normalize_and_spread_with_k(&y, gain, blocks, self.spread, k, &mut coefficients);
+            (coefficients, mask)
+        } else {
+            let mut y = [0i32; PVQ_MAX_N];
+            decode_vector_into(self.rd, n, k, &mut y[..n]);
+            let mask = collapse_mask(&y[..n], blocks);
+            let mut coefficients = vec![0.0; n];
+            normalize_and_spread_with_k(&y[..n], gain, blocks, self.spread, k, &mut coefficients);
+            (coefficients, mask)
         }
-        let mask = collapse_mask(&y, blocks);
-        let mut coefficients = vec![0.0; n];
-        normalize_and_spread_with_k(&y, gain, blocks, self.spread, k, &mut coefficients);
-        (coefficients, mask)
     }
 
     fn decode_cube_partition(
@@ -888,17 +905,55 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
     }
 }
 
-fn normal_costs(level: i32, band: usize) -> (Vec<i32>, usize) {
-    let (list, q) = cost_list(level, band);
-    let mut costs = Vec::with_capacity(list.len());
-    costs.push(q as i32);
-    for q in 1..=q {
-        costs.push(list[q] as i32 + 1);
-    }
-    (costs, q)
+#[derive(Clone, Copy)]
+enum CostList {
+    Normal(&'static [u8]),
+    Extra(&'static [i32]),
 }
 
-fn extra_cost_list(level: i32) -> (Vec<i32>, usize) {
+impl CostList {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            CostList::Normal(list) => list.len(),
+            CostList::Extra(list) => list.len(),
+        }
+    }
+
+    #[inline]
+    fn cost_at(&self, q: usize) -> i32 {
+        if q == 0 {
+            0
+        } else {
+            match self {
+                CostList::Normal(list) => list[q] as i32 + 1,
+                CostList::Extra(list) => list[q],
+            }
+        }
+    }
+
+    fn choose(&self, budget: i32) -> usize {
+        let qmax = self.len() - 1;
+        if qmax == 0 {
+            return 0;
+        }
+        let mut hi = qmax;
+        for q in 1..=qmax {
+            if self.cost_at(q) >= budget {
+                hi = q;
+                break;
+            }
+        }
+        let lo = hi - 1;
+        if budget - self.cost_at(lo) <= self.cost_at(hi) - budget {
+            lo
+        } else {
+            hi
+        }
+    }
+}
+
+fn extra_cost_list(level: i32) -> &'static [i32] {
     const L_M1: &[i32] = &[
         40, 27, 46, 60, 71, 80, 88, 95, 101, 106, 111, 115, 119, 123, 126, 129, 132, 137, 142, 147,
         151, 154, 158, 161, 164, 169, 174, 179, 183, 186, 190, 193, 196, 201, 206, 211, 215, 218,
@@ -911,41 +966,12 @@ fn extra_cost_list(level: i32) -> (Vec<i32>, usize) {
     const L_1: &[i32] = &[10, 43, 78, 108, 134, 158, 180, 201, 220, 237, 254];
     const L_2: &[i32] = &[7, 51, 94, 132, 166, 198, 228, 256];
     const L_3: &[i32] = &[5, 59, 110, 156, 198, 238];
-    let list = match level {
+    match level {
         -1 => L_M1,
         0 => L_0,
         1 => L_1,
         2 => L_2,
         _ => L_3,
-    };
-    (list.to_vec(), list[0] as usize)
-}
-
-fn cost_at(list: &[i32], q: usize) -> i32 {
-    if q == 0 {
-        0
-    } else {
-        list[q]
-    }
-}
-
-fn choose_cost(list: &[i32], budget: i32) -> usize {
-    let qmax = list.len() - 1;
-    if qmax == 0 {
-        return 0;
-    }
-    let mut hi = qmax;
-    for q in 1..=qmax {
-        if cost_at(list, q) >= budget {
-            hi = q;
-            break;
-        }
-    }
-    let lo = hi - 1;
-    if budget - cost_at(list, lo) <= cost_at(list, hi) - budget {
-        lo
-    } else {
-        hi
     }
 }
 
@@ -1178,14 +1204,15 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                     if c == 1 && !ctx.dual {
                         continue;
                     }
-                    let tmp = ctx.fold[c][from..n1].to_vec();
-                    let count = (n2 - n1).min(tmp.len());
-                    ctx.fold[c][n1..n1 + count].copy_from_slice(&tmp[..count]);
+                    if n1 <= ctx.fold[c].len() && n2 <= ctx.fold[c].len() {
+                        ctx.fold[c].copy_within(from..n1, n1);
+                    }
                 }
             }
         }
 
-        let mut folding: [Option<Vec<f32>>; 2] = [None, None];
+        let mut folding_buf = [[0.0f32; PVQ_MAX_N]; 2];
+        let mut folding_has = [false, false];
         let mut fills = [0u32; 2];
         let folding_enabled =
             ctx.source > 0 && (ctx.spread != 3 || ctx.blocks > 1 || ctx.tf_change[i] < 0);
@@ -1206,7 +1233,8 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                 }
                 fills[c] = fill;
                 if from + n <= ctx.fold[c].len() {
-                    folding[c] = Some(ctx.fold[c][from..from + n].to_vec());
+                    folding_buf[c][..n].copy_from_slice(&ctx.fold[c][from..from + n]);
+                    folding_has[c] = true;
                 }
             }
         } else {
@@ -1256,7 +1284,11 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                 xb,
                 ctx.blocks,
                 both_fill,
-                folding[0].as_deref(),
+                if folding_has[0] {
+                    Some(&folding_buf[0][..n])
+                } else {
+                    None
+                },
                 &mut remaining,
             )
         } else {
@@ -1269,7 +1301,11 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                 ctx.tf_change[i],
                 1.0,
                 fills[0],
-                folding[0].as_deref(),
+                if folding_has[0] {
+                    Some(&folding_buf[0][..n])
+                } else {
+                    None
+                },
                 &mut remaining,
             );
             (x, Vec::new(), mask, fold)
@@ -1287,7 +1323,11 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                     ctx.tf_change[i],
                     1.0,
                     fills[c],
-                    folding[c].as_deref(),
+                    if folding_has[c] {
+                        Some(&folding_buf[c][..n])
+                    } else {
+                        None
+                    },
                     &mut remaining,
                 );
                 let at = ctx.position(i);

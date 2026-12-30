@@ -1,6 +1,8 @@
 //! Pulse-vector codebooks, spreading and the integer angle helpers.
 #![allow(missing_docs)]
 
+use std::sync::OnceLock;
+
 use crate::range::RangeDecoder;
 
 use super::tables::{COST_DATA, COST_INDEX};
@@ -73,11 +75,76 @@ fn binom_capped(n: usize, k: usize) -> u128 {
 /// Number of signed integer vectors of length `n` with L1 norm `k`.
 /// Values above the range-decoder domain saturate; all valid codebook sizes
 /// are represented exactly.
+/// Largest dimension covered by the precomputed PVQ tables.
+pub(crate) const PVQ_MAX_N: usize = 176;
+/// Largest pulse count covered by the precomputed PVQ tables.
+pub(crate) const PVQ_MAX_K: usize = 128;
+
+struct PvqTables {
+    /// `v[n * (PVQ_MAX_K + 1) + k]` = V(n, k), saturated at `u32::MAX`.
+    v: Vec<u32>,
+    /// `u[n * (PVQ_MAX_K + 1) + k]` = sum_{j=0..k} V(n, j), saturated at `u64::MAX`.
+    u: Vec<u64>,
+}
+
+static PVQ_TABLES: OnceLock<PvqTables> = OnceLock::new();
+
+#[inline]
+fn tables() -> &'static PvqTables {
+    PVQ_TABLES.get_or_init(|| {
+        let stride = PVQ_MAX_K + 1;
+        let mut v = vec![0u32; (PVQ_MAX_N + 1) * stride];
+        let mut u = vec![0u64; (PVQ_MAX_N + 1) * stride];
+        for n in 0..=PVQ_MAX_N {
+            v[n * stride] = 1;
+        }
+        for n in 1..=PVQ_MAX_N {
+            for k in 1..=PVQ_MAX_K {
+                let value = finalize_v(
+                    v[(n - 1) * stride + k] as u64
+                        + v[n * stride + k - 1] as u64
+                        + v[(n - 1) * stride + k - 1] as u64,
+                );
+                v[n * stride + k] = value;
+            }
+        }
+        for n in 0..=PVQ_MAX_N {
+            let mut sum = 0u64;
+            for k in 0..=PVQ_MAX_K {
+                sum = sum.saturating_add(v[n * stride + k] as u64);
+                u[n * stride + k] = sum.min(u64::MAX);
+            }
+        }
+        PvqTables { v, u }
+    })
+}
+
+#[inline]
+fn finalize_v(value: u64) -> u32 {
+    if value >= u32::MAX as u64 {
+        u32::MAX
+    } else {
+        value as u32
+    }
+}
+
+#[inline]
+fn table_v(t: &PvqTables, n: usize, k: usize) -> u32 {
+    t.v[n * (PVQ_MAX_K + 1) + k]
+}
+
 pub fn vector_count(n: usize, k: usize) -> u32 {
     vector_count_wide(n, k).min(u32::MAX as u128) as u32
 }
 
 pub fn vector_count_wide(n: usize, k: usize) -> u128 {
+    if n <= PVQ_MAX_N && k <= PVQ_MAX_K {
+        let t = tables();
+        let value = table_v(t, n, k);
+        if value < u32::MAX {
+            return value as u128;
+        }
+    }
     if k == 0 {
         return 1;
     }
@@ -130,13 +197,16 @@ fn below(r: usize, k: usize, m: usize) -> u128 {
     }
 }
 
-/// Decode one PVQ integer vector. The returned vector has unit L1 norm `k`.
-pub fn decode_vector(rd: &mut RangeDecoder, n: usize, k: usize) -> Vec<i32> {
+/// Decode one PVQ integer vector into `out` (which must have room for `n`
+/// values). The returned vector has unit L1 norm `k`.
+pub fn decode_vector_into(rd: &mut RangeDecoder, n: usize, k: usize, out: &mut [i32]) {
+    let n = n.min(out.len());
     if n == 0 {
-        return Vec::new();
+        return;
     }
     if k == 0 {
-        return vec![0; n];
+        out[..n].fill(0);
+        return;
     }
     let total = vector_count_wide(n, k);
     let index = if total > u32::MAX as u128 {
@@ -146,20 +216,97 @@ pub fn decode_vector(rd: &mut RangeDecoder, n: usize, k: usize) -> Vec<i32> {
     } else {
         rd.decode_uint(total as u32) as u128
     };
-    unrank_vector(index, n, k)
+    unrank_vector_into(index, n, k, out);
+}
+
+/// Decode one PVQ integer vector. The returned vector has unit L1 norm `k`.
+pub fn decode_vector(rd: &mut RangeDecoder, n: usize, k: usize) -> Vec<i32> {
+    let mut out = vec![0i32; n];
+    decode_vector_into(rd, n, k, &mut out);
+    out
+}
+
+/// Unrank a PVQ index into `out` (which must have room for `n` values).
+pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
+    if n == 0 {
+        return;
+    }
+    let n = n.min(out.len());
+    if k == 0 {
+        out[..n].fill(0);
+        return;
+    }
+    if n > PVQ_MAX_N || k > PVQ_MAX_K || index > u32::MAX as u128 {
+        let y = unrank_vector_fallback(index, n, k);
+        out[..n].copy_from_slice(&y);
+        return;
+    }
+    let t = tables();
+    if table_v(t, n, k) == u32::MAX {
+        let y = unrank_vector_fallback(index, n, k);
+        out[..n].copy_from_slice(&y);
+        return;
+    }
+    let mut index = index as u64;
+    let stride = PVQ_MAX_K + 1;
+    let mut remaining = k;
+    for pos in 0..n {
+        if remaining == 0 {
+            out[pos..n].fill(0);
+            return;
+        }
+        let r = n - 1 - pos;
+        let vrow = &t.v[r * stride..(r + 1) * stride];
+        let vrow_next = &t.v[(r + 1) * stride..(r + 2) * stride];
+        let urow = &t.u[r * stride..(r + 1) * stride];
+        let v0 = vrow[remaining] as u64;
+        let v1 = vrow_next[remaining] as u64;
+        let half = (v0 + v1) / 2;
+        let negative = index >= half;
+        if negative {
+            index -= half;
+        }
+        let first_m = usize::from(negative);
+        let mut chosen = remaining;
+        let mut chosen_below = 0u64;
+        if remaining >= first_m {
+            let max_kk = remaining - first_m;
+            if index < urow[max_kk] {
+                let mut lo = 0usize;
+                let mut hi = max_kk;
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if index < urow[mid] {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                let kk = lo;
+                chosen_below = if kk == 0 { 0 } else { urow[kk - 1] };
+                chosen = remaining - kk;
+            }
+        }
+        index = index.saturating_sub(chosen_below);
+        out[pos] = if negative {
+            -(chosen as i32)
+        } else {
+            chosen as i32
+        };
+        remaining -= chosen;
+    }
 }
 
 /// Unrank a PVQ index without touching a range decoder.
-pub fn unrank_vector(mut index: u128, n: usize, k: usize) -> Vec<i32> {
-    if n == 0 {
-        return Vec::new();
-    }
-    if k == 0 {
-        return vec![0; n];
-    }
+pub fn unrank_vector(index: u128, n: usize, k: usize) -> Vec<i32> {
+    let mut out = vec![0i32; n];
+    unrank_vector_into(index, n, k, &mut out);
+    out
+}
+
+fn unrank_vector_fallback(mut index: u128, n: usize, k: usize) -> Vec<i32> {
     let mut y = vec![0i32; n];
     let mut remaining_pulses = k;
-
     for pos in 0..n {
         let r = n - 1 - pos;
         let v0 = vector_count_wide(r, remaining_pulses);
@@ -169,7 +316,6 @@ pub fn unrank_vector(mut index: u128, n: usize, k: usize) -> Vec<i32> {
         if negative {
             index -= half;
         }
-
         let first_m = if negative { 1 } else { 0 };
         let mut chosen = remaining_pulses;
         let mut chosen_below = 0u128;
@@ -182,14 +328,12 @@ pub fn unrank_vector(mut index: u128, n: usize, k: usize) -> Vec<i32> {
                 break;
             }
         }
-        // A corrupt index can only reach here through an inconsistent range
-        // decoder state. Selecting the largest magnitude keeps the L1 norm.
         index = index.saturating_sub(chosen_below);
-        if negative {
-            y[pos] = -(chosen as i32);
+        y[pos] = if negative {
+            -(chosen as i32)
         } else {
-            y[pos] = chosen as i32;
-        }
+            chosen as i32
+        };
         remaining_pulses -= chosen;
     }
     y
@@ -218,9 +362,7 @@ pub fn normalize_and_spread_with_k(
     } else {
         0.0
     };
-    for j in 0..n {
-        out[j] = y[j] as f32 * scale;
-    }
+    crate::simd::pvq_scale(y, scale, out);
 
     if spread == 0 || 2 * k >= n {
         return;
@@ -255,31 +397,9 @@ pub fn normalize_and_spread_with_k(
         let base = run * run_len;
         let x = &mut out[base..base + run_len];
         if let Some(stride) = second_stride {
-            rotate_pass(x, stride, s, c);
+            crate::simd::pvq_rotate_pass(x, stride, s, c);
         }
-        rotate_pass(x, 1, c, s);
-    }
-}
-
-fn rotate_pass(x: &mut [f32], stride: usize, a: f32, b: f32) {
-    let r = x.len();
-    if stride == 0 || stride >= r {
-        return;
-    }
-    for i in 0..r - stride {
-        let u = x[i];
-        let v = x[i + stride];
-        x[i + stride] = a * v + b * u;
-        x[i] = a * u - b * v;
-    }
-    if r > 2 * stride {
-        let start = r - 2 * stride - 1;
-        for i in (0..=start).rev() {
-            let u = x[i];
-            let v = x[i + stride];
-            x[i + stride] = a * v + b * u;
-            x[i] = a * u - b * v;
-        }
+        crate::simd::pvq_rotate_pass(x, 1, c, s);
     }
 }
 
@@ -327,11 +447,24 @@ pub fn integer_log_ratio(s: i32, c: i32) -> i32 {
     (ls as i32 - lc as i32) * 2048 + log_poly(sp) - log_poly(cp)
 }
 
+fn window_cached() -> &'static [f32; 120] {
+    static WINDOW: OnceLock<[f32; 120]> = OnceLock::new();
+    WINDOW.get_or_init(|| {
+        let mut w = [0.0f32; 120];
+        for (n, v) in w.iter_mut().enumerate() {
+            let x = std::f32::consts::PI * (n as f32 + 0.5) / 240.0;
+            *v = (std::f32::consts::FRAC_PI_2 * x.sin() * x.sin()).sin();
+        }
+        w
+    })
+}
+
+/// CELT overlap window values, computed once and cached.
 pub fn window() -> [f32; 120] {
-    let mut w = [0.0f32; 120];
-    for (n, v) in w.iter_mut().enumerate() {
-        let x = std::f32::consts::PI * (n as f32 + 0.5) / 240.0;
-        *v = (std::f32::consts::FRAC_PI_2 * x.sin() * x.sin()).sin();
-    }
-    w
+    *window_cached()
+}
+
+#[inline]
+pub(crate) fn window_ref() -> &'static [f32; 120] {
+    window_cached()
 }

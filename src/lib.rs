@@ -15,6 +15,7 @@ pub mod opus_layer;
 pub mod packet;
 pub mod range;
 pub mod silk;
+pub mod simd;
 pub mod softclip;
 
 pub use error::{ilog, Error};
