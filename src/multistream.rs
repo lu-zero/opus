@@ -24,17 +24,16 @@ pub struct MultistreamDecoder {
     decoded: Vec<f32>,
     /// Interleaved output staging.
     pcm: Vec<f32>,
-    /// Ambisonic/projection demixing matrix, if this is a projection stream.
+    /// Demixing matrix, only for family 3 (projection).
     projection: Option<ProjectionMatrix>,
-    /// Planar channels before the projection matrix.
-    projection_buf: Vec<f32>,
 }
 
 impl MultistreamDecoder {
     /// Create a decoder from the `OpusHead` information.
     ///
-    /// Mapping families 0 and 1 (and 255 for the decoder) are supported;
-    /// ambisonic projection families return [`Error::Unsupported`].
+    /// Mapping families 0, 1, 2 and 255 use their channel mapping table
+    /// directly.  For family 3 the demixing matrix is taken from the
+    /// `OpusHead`; a header without one returns [`Error::Unsupported`].
     pub fn new(head: &OpusHead, sample_rate: u32) -> Result<Self> {
         Self::new_projection(head, sample_rate, None)
     }
@@ -42,15 +41,16 @@ impl MultistreamDecoder {
     /// Create a decoder, optionally supplying the demixing matrix for
     /// mapping family 3.
     ///
-    /// Family 2 derives its matrix from the built-in ambisonic tables.
-    /// Family 3 needs `demixing` (column-wise Q15, `channels * decoded
-    /// channels` entries); without it it returns [`Error::Unsupported`].
+    /// Family 3 is the only family that mixes channels: it needs `demixing`
+    /// (column-wise Q15, `channels * decoded_channels` entries) or a matrix
+    /// in the `OpusHead`; without either it returns [`Error::Unsupported`].
+    /// Families 0, 1, 2 and 255 use their mapping table and ignore `demixing`.
     pub fn new_projection(
         head: &OpusHead,
         sample_rate: u32,
         demixing: Option<&[i16]>,
     ) -> Result<Self> {
-        let mut mapping = Mapping::from_head(head)?;
+        let mapping = Mapping::from_head(head)?;
         let mut decoders = Vec::with_capacity(mapping.streams);
         let mut stream_channels = Vec::with_capacity(mapping.streams);
         let mut stream_pcm = Vec::with_capacity(mapping.streams);
@@ -62,23 +62,20 @@ impl MultistreamDecoder {
         }
         let channels = mapping.output_channels();
         let decoded_channels = mapping.decoded_channels();
-        let projection = match head.mapping_family {
-            2 => Some(ProjectionMatrix::ambisonic(channels)?),
-            3 => {
-                let matrix = demixing.ok_or(Error::Unsupported)?;
-                Some(ProjectionMatrix::from_data(
-                    channels,
-                    decoded_channels,
-                    matrix,
-                )?)
-            }
-            _ => None,
+        let projection = if head.mapping_family == 3 {
+            let matrix: &[i16] = match demixing {
+                Some(m) => m,
+                None if !head.demixing_matrix.is_empty() => &head.demixing_matrix,
+                None => return Err(Error::Unsupported),
+            };
+            Some(ProjectionMatrix::from_data(
+                channels,
+                decoded_channels,
+                matrix,
+            )?)
+        } else {
+            None
         };
-        if projection.is_some() {
-            // The reference projection decoder uses a trivial mapping inside
-            // the multistream layer; the matrix does the real mapping.
-            mapping.mapping = (0..channels as u8).collect();
-        }
         Ok(MultistreamDecoder {
             mapping,
             decoders,
@@ -89,7 +86,6 @@ impl MultistreamDecoder {
             decoded: vec![0.0; MAX_FRAME_SAMPLES * decoded_channels],
             pcm: vec![0.0; MAX_FRAME_SAMPLES * channels],
             projection,
-            projection_buf: vec![0.0; MAX_FRAME_SAMPLES * channels],
         })
     }
 
@@ -164,20 +160,13 @@ impl MultistreamDecoder {
             return Err(Error::BufferTooSmall);
         }
         if self.projection.is_some() {
-            for i in 0..samples {
-                for c in 0..self.channels {
-                    let mapped = self.mapping.mapping[c];
-                    self.projection_buf[i * self.channels + c] = if mapped == 255 {
-                        0.0
-                    } else {
-                        self.decoded[mapped as usize * samples + i]
-                    };
-                }
-            }
+            // Family 3: the matrix maps all decoded channels (K) to the
+            // output channels (C).
+            let decoded_channels = self.mapping.decoded_channels();
             let matrix = self.projection.as_ref().unwrap();
             matrix.multiply(
-                &self.projection_buf[..needed],
-                self.channels,
+                &self.decoded[..decoded_channels * samples],
+                decoded_channels,
                 out,
                 self.channels,
                 samples,
@@ -204,7 +193,7 @@ impl MultistreamDecoder {
         if let Ok(samples) = result {
             let n = samples * self.channels;
             for (o, v) in out[..n].iter_mut().zip(pcm[..n].iter()) {
-                *o = (v.clamp(-1.0, 1.0) * 32768.0).round() as i16;
+                *o = (v.clamp(-1.0, 1.0) * 32768.0).round_ties_even() as i16;
             }
         }
         self.pcm = pcm;
@@ -227,6 +216,7 @@ mod tests {
             stream_count: if family == 0 { 1 } else { streams },
             coupled_count: if family == 0 { channels - 1 } else { coupled },
             channel_mapping: map.to_vec(),
+            demixing_matrix: Vec::new(),
         }
     }
 
@@ -275,21 +265,37 @@ mod tests {
     }
 
     #[test]
-    fn family2_builds_an_ambisonic_matrix() {
-        // First order: four ambisonic channels, four mono streams.
+    fn family2_is_plain_multistream_mapping() {
+        // RFC 8486: family 2 has no matrix; the mapping table gives the
+        // ambisonic channels directly.
         let mut ms = MultistreamDecoder::new(&head(2, 4, 4, 0, &[0, 1, 2, 3]), 48000).unwrap();
-        assert!(ms.is_projection());
+        assert!(!ms.is_projection());
         assert_eq!(ms.channels(), 4);
         // A 20 ms packet per stream: self-delimited for the first three.
         let data = [0x08u8, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08];
         let mut out = vec![0f32; 5760 * 4];
         assert_eq!(ms.decode_float(&data, &mut out).unwrap(), 960);
         assert!(out[..960 * 4].iter().all(|v| *v == 0.0));
+
+        // 2nd order with the two non-diegetic channels: 10 streams, 1 coupled?
+        // ACN for order 2 is 9, plus 2 non-diegetic = 11.  The reference
+        // mapping is [2..10, 0, 1].
+        let map = vec![2u8, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1];
+        let h = head(2, 11, 10, 1, &map);
+        let mut ms = MultistreamDecoder::new(&h, 48000).unwrap();
+        assert!(!ms.is_projection());
+        assert_eq!(ms.channels(), 11);
+        let data = [
+            0x08u8, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08, 0x00,
+            0x08, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08,
+        ];
+        let mut out = vec![0f32; 5760 * 11];
+        assert_eq!(ms.decode_float(&data, &mut out).unwrap(), 960);
     }
 
     #[test]
-    fn family3_needs_an_external_matrix() {
-        let h = head(3, 2, 2, 0, &[0, 1]);
+    fn family3_needs_a_matrix() {
+        let h = head(3, 2, 2, 0, &[]);
         assert_eq!(
             MultistreamDecoder::new(&h, 48000).err(),
             Some(Error::Unsupported)
@@ -298,6 +304,47 @@ mod tests {
         let ms = MultistreamDecoder::new_projection(&h, 48000, Some(&identity)).unwrap();
         assert!(ms.is_projection());
         assert_eq!(ms.channels(), 2);
+
+        // C > K is accepted: 4 outputs from 2 decoded channels.
+        let h = head(3, 4, 1, 1, &[]);
+        let matrix = [16384i16; 8];
+        let mut ms = MultistreamDecoder::new_projection(&h, 48000, Some(&matrix)).unwrap();
+        assert!(ms.is_projection());
+        assert_eq!(ms.channels(), 4);
+        // A TOC-only packet is a DTX frame; before any decoded audio that is
+        // silence even after the matrix.
+        let data = [0x08u8];
+        let mut out = vec![0f32; 5760 * 4];
+        assert_eq!(ms.decode_float(&data, &mut out).unwrap(), 960);
+        assert!(out[..960 * 4].iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn family3_matrix_from_opus_head() {
+        // OpusHead: version 1, C = 2, family 3, N = 1, M = 1, 2x2 matrix.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"OpusHead");
+        data.push(1);
+        data.push(2);
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&48000u32.to_le_bytes());
+        data.extend_from_slice(&0i16.to_le_bytes());
+        data.push(3);
+        data.push(1);
+        data.push(1);
+        for v in [32767i16, 0, 0, 32767] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let head = OpusHead::parse(&data).unwrap();
+        assert_eq!(head.demixing_matrix, [32767, 0, 0, 32767]);
+
+        let mut ms = MultistreamDecoder::new(&head, 48000).unwrap();
+        assert!(ms.is_projection());
+        assert_eq!(ms.channels(), 2);
+        // TOC-only packet: one 20 ms DTX frame, silent before any audio.
+        let mut out = vec![0f32; 5760 * 2];
+        assert_eq!(ms.decode_float(&[0x08], &mut out).unwrap(), 960);
+        assert!(out[..960 * 2].iter().all(|v| *v == 0.0));
     }
 
     #[test]

@@ -31,8 +31,13 @@ pub struct OpusHead {
     pub stream_count: u8,
     /// Number of coupled (stereo) Opus streams.
     pub coupled_count: u8,
-    /// Channel mapping table (`channels` entries, empty for family 0).
+    /// Channel mapping table (`channels` entries, empty for family 0 and
+    /// family 3).
     pub channel_mapping: Vec<u8>,
+    /// Demixing matrix for mapping family 3, column-wise Q15
+    /// (`channels * (stream_count + coupled_count)` entries).  Empty for
+    /// other families.
+    pub demixing_matrix: Vec<i16>,
 }
 
 impl OpusHead {
@@ -89,11 +94,12 @@ impl OpusHead {
             return Err(Error::InvalidConfig);
         }
 
-        let (stream_count, coupled_count, channel_mapping) = if mapping_family == 0 {
+        let (stream_count, coupled_count, channel_mapping, demixing_matrix) = if mapping_family == 0
+        {
             if channels > 2 {
                 return Err(Error::InvalidConfig);
             }
-            (1, channels - 1, Vec::new())
+            (1, channels - 1, Vec::new(), Vec::new())
         } else {
             if rest.len() < 2 + channels as usize {
                 return Err(Error::InvalidConfig);
@@ -106,17 +112,31 @@ impl OpusHead {
             if stream_count as u16 + coupled_count as u16 > 255 {
                 return Err(Error::InvalidConfig);
             }
-            let channel_mapping = rest[2..2 + channels as usize].to_vec();
-            // Families 1 and 255 index the mapping table directly.  Other
-            // families (ambisonics) have their own interpretation; leave
-            // them to the caller.
-            if mapping_family == 1 {
-                let streams = stream_count as u16 + coupled_count as u16;
-                if channel_mapping.iter().any(|&m| m as u16 >= streams) {
+            let streams = stream_count as usize + coupled_count as usize;
+            if mapping_family == 3 {
+                // Family 3's table is the demixing matrix, not a channel
+                // mapping.
+                let needed = 2 + 2 * streams * channels as usize;
+                if rest.len() < needed {
                     return Err(Error::InvalidConfig);
                 }
+                let matrix = (0..streams * channels as usize)
+                    .map(|i| i16::from_le_bytes([rest[2 + 2 * i], rest[3 + 2 * i]]))
+                    .collect();
+                (stream_count, coupled_count, Vec::new(), matrix)
+            } else {
+                let channel_mapping = rest[2..2 + channels as usize].to_vec();
+                // Families 1, 2 and 255 index the mapping table directly.
+                if mapping_family == 1 || mapping_family == 2 || mapping_family == 255 {
+                    if channel_mapping
+                        .iter()
+                        .any(|&m| m != 255 && m as usize >= streams)
+                    {
+                        return Err(Error::InvalidConfig);
+                    }
+                }
+                (stream_count, coupled_count, channel_mapping, Vec::new())
             }
-            (stream_count, coupled_count, channel_mapping)
         };
 
         Ok(OpusHead {
@@ -129,7 +149,22 @@ impl OpusHead {
             stream_count,
             coupled_count,
             channel_mapping,
+            demixing_matrix,
         })
+    }
+
+    fn write_table(&self, out: &mut Vec<u8>) {
+        if self.mapping_family != 0 {
+            out.push(self.stream_count);
+            out.push(self.coupled_count);
+            if self.mapping_family == 3 {
+                for v in &self.demixing_matrix {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            } else {
+                out.extend_from_slice(&self.channel_mapping);
+            }
+        }
     }
 
     /// Serialize the header.
@@ -142,11 +177,7 @@ impl OpusHead {
         out.extend_from_slice(&self.input_sample_rate.to_le_bytes());
         out.extend_from_slice(&self.output_gain.to_le_bytes());
         out.push(self.mapping_family);
-        if self.mapping_family != 0 {
-            out.push(self.stream_count);
-            out.push(self.coupled_count);
-            out.extend_from_slice(&self.channel_mapping);
-        }
+        self.write_table(&mut out);
         out
     }
 
@@ -159,11 +190,7 @@ impl OpusHead {
         out.extend_from_slice(&self.input_sample_rate.to_le_bytes());
         out.extend_from_slice(&self.output_gain.to_le_bytes());
         out.push(self.mapping_family);
-        if self.mapping_family != 0 {
-            out.push(self.stream_count);
-            out.push(self.coupled_count);
-            out.extend_from_slice(&self.channel_mapping);
-        }
+        self.write_table(&mut out);
         out
     }
 
@@ -227,6 +254,44 @@ mod tests {
         assert_eq!(h.total_streams(), 4);
         assert_eq!(h.channel_mapping, [0, 1, 2, 3]);
         assert_eq!(h.write(), data);
+    }
+
+    #[test]
+    fn family3_matrix_roundtrip() {
+        // C = 4, K = 2 (one stereo stream): 8 matrix entries.
+        let matrix: Vec<i16> = vec![16384, -16384, 8192, -8192, 1, 2, 3, 4];
+        let mut data = Vec::new();
+        data.extend_from_slice(b"OpusHead");
+        data.push(1);
+        data.push(4);
+        data.extend_from_slice(&312u16.to_le_bytes());
+        data.extend_from_slice(&48000u32.to_le_bytes());
+        data.extend_from_slice(&0i16.to_le_bytes());
+        data.push(3);
+        data.push(1);
+        data.push(1);
+        for v in &matrix {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let h = OpusHead::parse(&data).unwrap();
+        assert_eq!(h.channels, 4);
+        assert_eq!(h.stream_count, 1);
+        assert_eq!(h.coupled_count, 1);
+        assert!(h.channel_mapping.is_empty());
+        assert_eq!(h.demixing_matrix, matrix);
+        assert_eq!(h.write(), data);
+
+        let dops = h.write_dops();
+        let h2 = OpusHead::parse_dops(&dops).unwrap();
+        assert_eq!(h2.demixing_matrix, matrix);
+        assert_eq!(h2.write_dops(), dops);
+
+        // A truncated matrix is rejected.
+        assert_eq!(
+            OpusHead::parse(&data[..data.len() - 1]).unwrap_err(),
+            Error::InvalidConfig
+        );
     }
 
     #[test]

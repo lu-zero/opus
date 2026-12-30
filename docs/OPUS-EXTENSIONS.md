@@ -79,6 +79,12 @@ Notes:
 * `OPUS_SET_IGNORE_EXTENSIONS` makes the decoder ignore the container;
   DRED is explicitly decoded separately and is not affected
   (`include/opus_defines.h:831-837`).
+* Default setting: like libopus, the decoder decodes extensions by default
+  (`set_ignore_extensions(false)`).  The official RFC test vectors contain
+  random padding that can look like extension ID 124 (vector 01 packets 1826
+  and 2082); a QEXT-enabled build should call `set_ignore_extensions(true)`
+  when decoding those vectors to reproduce the stored references.  The spec
+  recommends running the official vectors with extensions off.
 
 ## 3. Enhancements that are not extension payloads
 

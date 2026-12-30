@@ -409,6 +409,11 @@ impl OpusDecoder {
                 result?;
             }
 
+            // Range of the main frame, used for the final range.  CELT's
+            // includes the QEXT stream range (`st->rng = dec->rng ^
+            // ext_dec.rng`); SILK-only frames use the shared decoder after
+            // the redundancy header.
+            let main_range;
             if mode != Mode::SILK {
                 // Make sure to discard any previous CELT state after a mode
                 // change (unless the previous frame had redundancy).
@@ -420,6 +425,9 @@ impl OpusDecoder {
                 // packets and the high band for hybrid packets.
                 self.celt
                     .decode_frame_with_qext(&mut rd, qext, &mut self.frame_buf)?;
+                // Capture it before any SILK->CELT redundant frame overwrites
+                // the CELT decoder's rng.
+                main_range = self.celt.rng();
             } else {
                 // For hybrid -> SILK transitions, let the CELT MDCT do a
                 // fade-out by decoding a silence frame.
@@ -435,6 +443,7 @@ impl OpusDecoder {
                         0..end_band,
                     );
                 }
+                main_range = rd.range();
             }
 
             // 5 ms redundant frame for SILK->CELT transitions.
@@ -502,12 +511,7 @@ impl OpusDecoder {
             }
 
             apply_gain(self.gain, &mut self.frame_buf[..frame_len]);
-            self.last_range = rd.range();
-            if frame.len() <= 1 {
-                self.last_range = 0;
-            } else {
-                self.last_range ^= redundant_rng;
-            }
+            self.last_range = main_range ^ redundant_rng;
             self.prev = PreviousFrame {
                 mode: Some(mode),
                 redundancy: has_redundancy && !celt_to_silk,

@@ -45,33 +45,36 @@ impl Mapping {
 
     /// Derive the mapping from an `OpusHead`.
     ///
-    /// Families 2 and 3 are projection mappings; [`crate::MultistreamDecoder`]
-    /// applies the demixing matrix on top of this channel mapping.
+    /// Families 0, 1, 2 and 255 are plain channel mappings; family 2's
+    /// mapping table works exactly like family 1 and produces the ambisonic
+    /// channels directly (there is no matrix: RFC 8486 section 3.1).  Family
+    /// 3 is the projection family: its table is a demixing matrix, so the
+    /// trivial mapping is used here and [`crate::MultistreamDecoder`] applies
+    /// the matrix.
     pub fn from_head(head: &OpusHead) -> Result<Self> {
+        let channels = head.channels as usize;
         match head.mapping_family {
             0 => Mapping::new(
                 1,
                 head.channels.saturating_sub(1) as usize,
                 (0..head.channels).collect(),
             ),
-            1 | 255 => Mapping::new(
-                head.stream_count as usize,
-                head.coupled_count as usize,
-                head.channel_mapping.clone(),
-            ),
-            2 | 3 => {
-                // Projection streams code exactly one Opus channel per
-                // output channel.
-                let channels = head.channels as usize;
-                if head.stream_count as usize + head.coupled_count as usize != channels {
-                    return Err(Error::InvalidConfig);
-                }
+            1 | 2 | 255 => {
                 if head.mapping_family == 2 {
-                    let valid = (1..=5).any(|order| {
-                        let acn = (order + 1) * (order + 1);
-                        channels == acn || channels == acn + 2
-                    });
-                    if !valid {
+                    // C = (n+1)^2 or (n+1)^2 + 2 for n = 0..14.
+                    if !(1..=227).contains(&channels) {
+                        return Err(Error::InvalidConfig);
+                    }
+                    let order_plus_one = (channels as f64).sqrt().floor() as usize;
+                    let order_plus_one = if (order_plus_one + 1) * (order_plus_one + 1) <= channels
+                    {
+                        order_plus_one + 1
+                    } else {
+                        order_plus_one
+                    };
+                    let acn = order_plus_one * order_plus_one;
+                    let nondiegetic = channels - acn;
+                    if nondiegetic != 0 && nondiegetic != 2 {
                         return Err(Error::InvalidConfig);
                     }
                 }
@@ -80,6 +83,19 @@ impl Mapping {
                     head.coupled_count as usize,
                     head.channel_mapping.clone(),
                 )
+            }
+            3 => {
+                // Family 3: the header table is the demixing matrix.  The
+                // reference projection decoder uses a trivial mapping and the
+                // matrix maps all K decoded channels to the C outputs.  C and
+                // K need not be equal.
+                let streams = head.stream_count as usize;
+                let coupled = head.coupled_count as usize;
+                let decoded = streams + coupled;
+                let mapping: Vec<u8> = (0..channels)
+                    .map(|i| if i < decoded { i as u8 } else { 255 })
+                    .collect();
+                Mapping::new(streams, coupled, mapping)
             }
             _ => Err(Error::Unsupported),
         }
@@ -186,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn family2_projection() {
+    fn family2_is_plain_mapping() {
         // Order 1 is 4 ambisonic channels, coded as 4 mono streams.
         let h = head(2, 4, 4, 0, &[0, 1, 2, 3]);
         let m = Mapping::from_head(&h).unwrap();
@@ -198,9 +214,43 @@ mod tests {
         let h = head(2, 6, 5, 1, &[2, 3, 4, 5, 0, 1]);
         assert!(Mapping::from_head(&h).is_ok());
 
+        // A skipped channel uses mapping byte 255; K need not equal C.
+        let h = head(2, 4, 3, 0, &[0, 1, 2, 255]);
+        let m = Mapping::from_head(&h).unwrap();
+        assert_eq!(m.decoded_channels(), 3);
+        assert_eq!(m.output_channels(), 4);
+
+        // Order 0 (1 or 3 channels) and orders above 5 are valid: family 2
+        // has no matrix.
+        assert!(Mapping::from_head(&head(2, 1, 1, 0, &[0])).is_ok());
+        assert!(Mapping::from_head(&head(2, 3, 3, 0, &[0, 1, 2])).is_ok());
+        let map64: Vec<u8> = (0..64).collect();
+        assert!(Mapping::from_head(&head(2, 64, 64, 0, &map64)).is_ok());
+
         // A channel count that is not an ambisonic layout is rejected.
         let h = head(2, 5, 5, 0, &[0, 1, 2, 3, 4]);
         assert_eq!(Mapping::from_head(&h).unwrap_err(), Error::InvalidConfig);
+    }
+
+    #[test]
+    fn family3_uses_trivial_mapping_and_allows_c_different_from_k() {
+        // C = 2, K = 2; the 8 bytes after streams/coupled are matrix bytes,
+        // not mapping bytes.
+        let matrix = [0x34u8, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xde, 0xf0];
+        let h = head(3, 2, 1, 1, &matrix);
+        let m = Mapping::from_head(&h).unwrap();
+        assert_eq!(m.streams, 1);
+        assert_eq!(m.coupled, 1);
+        assert_eq!(m.decoded_channels(), 2);
+        assert_eq!(m.mapping, [0, 1]);
+
+        // C = 4 > K = 2: mapping entries above K are unused placeholders.
+        let matrix16 = [0x11u8; 16];
+        let h = head(3, 4, 1, 1, &matrix16);
+        let m = Mapping::from_head(&h).unwrap();
+        assert_eq!(m.decoded_channels(), 2);
+        assert_eq!(m.output_channels(), 4);
+        assert_eq!(m.mapping, [0, 1, 255, 255]);
     }
 
     #[test]

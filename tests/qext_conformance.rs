@@ -1,9 +1,11 @@
 //! QEXT (quality extension) conformance, only built with the `qext` feature.
 //!
-//! `tests/data/qext_short.packets` and `qext_short_ref.pcm` were produced by
-//! a QEXT-enabled libopus 1.6.1-139 (mono, 2.5 ms frames, ~500 kb/s).  The
-//! reference PCM uses the `[u32 samples][i16 interleaved]` record format of
-//! `tools/opus_ref_pcm.c`.
+//! `tests/data/qext_short.packets`, `qext_short_ref.pcm` and
+//! `qext_short.ref` were produced by a QEXT-enabled libopus 1.6.1-139 (mono,
+//! 2.5 ms frames, ~500 kb/s).  The reference PCM uses the
+//! `[u32 samples][i16 interleaved]` record format of `tools/opus_ref_pcm.c`;
+//! `qext_short.ref` is the per-packet output of `tools/opus_ref_decode.c`
+//! with the final range of each packet.
 
 #![cfg(feature = "qext")]
 
@@ -16,10 +18,27 @@ fn read_u32(data: &[u8], pos: &mut usize) -> u32 {
     v
 }
 
+fn reference_ranges() -> Vec<u32> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(dir.join("tests/data/qext_short.ref")).unwrap();
+    text.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.first() == Some(&"pkt") {
+                let pos = f.iter().position(|&v| v == "range")?;
+                Some(u32::from_str_radix(f[pos + 1], 16).unwrap())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn compare(ignore_extensions: bool) -> (usize, usize, i32) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let packets = std::fs::read(dir.join("tests/data/qext_short.packets")).unwrap();
     let reference = std::fs::read(dir.join("tests/data/qext_short_ref.pcm")).unwrap();
+    let ranges = reference_ranges();
 
     let channels = 1;
     let mut dec = OpusDecoder::new(48000, channels).unwrap();
@@ -38,6 +57,14 @@ fn compare(ignore_extensions: bool) -> (usize, usize, i32) {
         let ref_samples = read_u32(&reference, &mut rpos) as usize;
         let samples = dec.decode_float(data, &mut pcm, false).unwrap();
         assert_eq!(samples, ref_samples, "packet {count}: sample count");
+        if !ignore_extensions {
+            // The final range includes the QEXT stream range XOR.
+            assert_eq!(
+                dec.last_range(),
+                ranges[count],
+                "packet {count}: final range"
+            );
+        }
 
         for i in 0..ref_samples * channels {
             let off = rpos + 2 * i;

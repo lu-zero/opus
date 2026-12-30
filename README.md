@@ -14,12 +14,16 @@ checked against the reference C implementation, [libopus][1].
 * SILK output (vectors 02/03/04) is bit-exact against libopus. CELT and hybrid
   output differ only at float-rounding level.
 * Supported: all Opus output rates (8/12/16/24/48 kHz), mono/stereo,
-  multistream channel mapping and ambisonic projection (mapping families
-  0/1/2/3), packet loss concealment (SILK and CELT), SILK LBRR/FEC, DTX,
+  multistream channel mapping (families 0, 1, 2 and 255) and projection
+  (family 3), packet loss concealment (SILK and CELT), SILK LBRR/FEC, DTX,
   soft clipping and output gain (`OPUS_SET_GAIN`).
 * Extension payloads: QEXT decoding behind the `qext` feature; DRED entropy
   payload, RDOVAE features and LPCNet/FARGAN audio recovery (`src/dred.rs`,
   `src/dred/`). The neural weights are loaded at runtime, never embedded.
+  As in libopus, extensions are decoded by default; call
+  `set_ignore_extensions(true)` to reproduce the official (non-QEXT) test
+  vectors with a QEXT-enabled build, since their random padding can look like
+  extension ID 124.
 
 ## Performance
 
@@ -50,7 +54,7 @@ VLEN-agnostic verification.
 | `src/silk/` | SILK layer |
 | `src/celt/` | CELT layer |
 | `src/extensions.rs` | Opus extension container (padding-area TLV) |
-| `src/multistream.rs`, `src/projection.rs` | Multistream and ambisonic projection decoding |
+| `src/multistream.rs`, `src/projection.rs` | Multistream channel mapping and family 3 projection decoding |
 | `src/dred.rs`, `src/dred/` | DRED payload, RDOVAE features, LPCNet/FARGAN recovery |
 | `src/capi.rs`, `include/opus_rs.h` | C API (cargo-c) |
 | `tests/` | Conformance tests against libopus |

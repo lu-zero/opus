@@ -251,6 +251,12 @@ impl Celt {
         &tables::WINDOW
     }
 
+    /// Final range coder state of the last decoded frame (`st->rng`), including
+    /// the QEXT stream range when a QEXT payload was decoded.
+    pub fn rng(&self) -> u32 {
+        self.rng
+    }
+
     /// Create a decoder producing `stereo` (1 or 2) output channels.
     pub fn new(stereo: bool) -> Self {
         let channels = if stereo { 2 } else { 1 };

@@ -141,6 +141,11 @@ fn range_state_matches_reference() {
     for index in 1..=12u8 {
         let (packets, reference) = vector(index);
         let mut dec = OpusDecoder::new(48000, 2).unwrap();
+        // The official vectors were produced without extensions, and their
+        // random padding can look like a QEXT extension (ID 124).  When the
+        // `qext` feature is compiled in, test the base decoder here; QEXT
+        // conformance is covered by tests/qext_conformance.rs.
+        dec.set_ignore_extensions(true);
         let mut pcm = vec![0f32; 5760 * 2];
         for (n, (data, reference)) in packets.iter().zip(reference.iter()).enumerate() {
             dec.decode_float(data, &mut pcm, false)
@@ -239,6 +244,7 @@ fn pcm_matches_reference() {
     for index in 1..=12u8 {
         let (packets, reference) = vector(index);
         let mut dec = OpusDecoder::new(48000, 2).unwrap();
+        dec.set_ignore_extensions(true);
         let mut pcm = vec![0f32; 5760 * 2];
 
         for (n, (data, reference)) in packets.iter().zip(reference.iter()).enumerate() {

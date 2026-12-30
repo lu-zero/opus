@@ -23,8 +23,8 @@ First release of the pure-Rust Opus decoder.
 - Frame redundancy and mode-transition cross-fades, soft clipping of overloud
   output.
 - `OpusHead` and `dOps` parsing/writing, multistream channel mapping
-  (families 0, 1 and 255) and ambisonic projection decoding (families 2 and
-  3, ambisonic orders 1-5).
+  (families 0, 1, 2 and 255) and family 3 projection decoding with the
+  demixing matrix carried in the OpusHead.
 - Opus extension container parser (padding-area TLV records) with frame
   separators, increments and repetition.
 - QEXT (extension ID 124) decoding behind the `qext` feature.

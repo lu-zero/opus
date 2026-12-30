@@ -112,14 +112,17 @@ OPUS_RS_EXPORT int opus_rs_decoder_get_gain(const OpusRsDecoder *dec,
 
 /**
  * Create a multistream/projection decoder from OpusHead extradata.
+ *
+ * Handles mapping families 0, 1, 2 and 255 (plain channel mapping) and
+ * family 3 (projection; its demixing matrix is read from the OpusHead).
  */
 OPUS_RS_EXPORT OpusRsMultistreamDecoder *
 opus_rs_multistream_decoder_create(const uint8_t *extradata, size_t len,
                                    uint32_t sample_rate, int *error);
 
 /**
- * Create a projection decoder with an explicit column-wise Q15 demixing
- * matrix (needed for mapping family 3).
+ * Create a projection decoder for mapping family 3 with an explicit
+ * column-wise Q15 demixing matrix (overrides the matrix in the OpusHead).
  */
 OPUS_RS_EXPORT OpusRsMultistreamDecoder *
 opus_rs_multistream_decoder_create_projection(const uint8_t *extradata,

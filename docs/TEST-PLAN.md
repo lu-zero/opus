@@ -29,7 +29,7 @@ libopus 1.6.1-139 wherever a property is not obvious from the RFC alone.
 | OpusHead validation and roundtrip | `opus_head::tests::*` | done |
 | Multistream packet splitting | `mapping::tests::*` | done |
 | Multistream decoder | `multistream::tests::*` | done |
-| Projection families 2/3 | `projection::tests::*` (libopus matrix/multiply reference), `multistream::tests::family*` | done |
+| Family 2 mapping / family 3 projection | `projection::tests::*` (libopus matrix/multiply reference), `multistream::tests::family*` | done |
 | Soft clipping | `softclip::tests::*` incl. libopus golden data | done |
 | DRED entropy payload | `dred::tests::matches_reference_decoder` (state/latent hashes) | done |
 | DRED RDOVAE features | `dred::tests` (320/320 values bit-identical to the C reference) | done |
@@ -78,7 +78,7 @@ libopus 1.6.1-139 wherever a property is not obvious from the RFC alone.
 | --- | --- | --- |
 | Metadata on all 12 vectors | `tests/mka_conformance.rs::packet_metadata_matches_reference` | done |
 | PCM on all 12 vectors | `opus_compare` (official metric): all PASS, see the table below | done |
-| QEXT (feature `qext`) | `tests/qext_conformance.rs` (committed QEXT stream, max 1 LSB) | done |
+| QEXT (feature `qext`) | `tests/qext_conformance.rs` (committed QEXT stream, max 1 LSB, final range exact vs `qext_short.ref`) | done |
 | Loss/FEC/gain/mode switches vs libopus | `tests/decoder_reference.rs` (mixed SILK/CELT/hybrid stream, worst 3 LSB) | done |
 | Output gain | `decoder::tests::gain_is_validated_and_applied` | done |
 | Soft-clip memory rules | `decoder::tests::softclip_memory_rules` | done |
