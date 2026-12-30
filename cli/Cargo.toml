@@ -1,0 +1,16 @@
+[package]
+name = "opus-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Analysis and decoding CLI for the pure-Rust Opus decoder"
+
+[dependencies]
+opus = { path = ".." }
+winnow-args = "0.6"
+av-format = "0.7"
+matroska = { git = "https://github.com/rust-av/matroska" }
+
+[[bin]]
+name = "opus-tool"
+path = "src/main.rs"
