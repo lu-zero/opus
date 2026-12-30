@@ -59,7 +59,8 @@ impl OpusHead {
 
     /// Parse a `dOps` box payload (the ISO-BMFF / Matroska form).
     ///
-    /// Unlike `OpusHead`, `dOps` has no magic and its version field is 0.
+    /// Unlike `OpusHead`, `dOps` has no magic, its version field is 0 and its
+    /// integer fields are big-endian (Opus in ISOBMFF).
     pub fn parse_dops(data: &[u8]) -> Result<Self> {
         // version(1) channels(1) pre_skip(2) rate(4) gain(2) family(1)
         const DOPS_MIN_SIZE: usize = 11;
@@ -72,9 +73,9 @@ impl OpusHead {
         Self::from_fields(
             1, // dOps version 0 is the same header format as OpusHead 1
             data[1],
-            u16::from_le_bytes([data[2], data[3]]),
-            u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
-            i16::from_le_bytes([data[8], data[9]]),
+            u16::from_be_bytes([data[2], data[3]]),
+            u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+            i16::from_be_bytes([data[8], data[9]]),
             data[10],
             &data[DOPS_MIN_SIZE..],
         )
@@ -181,14 +182,14 @@ impl OpusHead {
         out
     }
 
-    /// Serialize as a `dOps` box payload.
+    /// Serialize as a `dOps` box payload (big-endian, like the box).
     pub fn write_dops(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(11 + 2 + self.channels as usize);
         out.push(0); // dOps version
         out.push(self.channels);
-        out.extend_from_slice(&self.pre_skip.to_le_bytes());
-        out.extend_from_slice(&self.input_sample_rate.to_le_bytes());
-        out.extend_from_slice(&self.output_gain.to_le_bytes());
+        out.extend_from_slice(&self.pre_skip.to_be_bytes());
+        out.extend_from_slice(&self.input_sample_rate.to_be_bytes());
+        out.extend_from_slice(&self.output_gain.to_be_bytes());
         out.push(self.mapping_family);
         self.write_table(&mut out);
         out
@@ -254,6 +255,22 @@ mod tests {
         assert_eq!(h.total_streams(), 4);
         assert_eq!(h.channel_mapping, [0, 1, 2, 3]);
         assert_eq!(h.write(), data);
+    }
+
+    #[test]
+    fn dops_is_big_endian() {
+        // dOps: version 0, 2 channels, pre-skip 312, rate 48000, gain -256,
+        // family 0.
+        let dops = [
+            0u8, 2, 0x01, 0x38, 0x00, 0x00, 0xbb, 0x80, 0xff, 0x00, 0,
+        ];
+        let h = OpusHead::parse_dops(&dops).unwrap();
+        assert_eq!(h.channels, 2);
+        assert_eq!(h.pre_skip, 312);
+        assert_eq!(h.input_sample_rate, 48000);
+        assert_eq!(h.output_gain, -256);
+        assert_eq!(h.mapping_family, 0);
+        assert_eq!(h.write_dops(), dops);
     }
 
     #[test]
