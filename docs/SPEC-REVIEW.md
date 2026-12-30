@@ -368,6 +368,40 @@ a short `dOps` subsection.
   QEXT-enabled libopus.  The spec now documents the extension setting
   (recommended off for the official vectors, reference default on).
 
+### 2b. Neural weight names and `recip` shift guard
+
+The clean-room implementation was then run against the real pinned DNN weight
+archive (`weights_blob.bin`, 8,785,408 bytes, 419 records; generated with
+libopus's weight writer, never committed).  Two spec ambiguities surfaced:
+
+* `dred.md` section 5 wrote `h = tanh(gru_init(x)) 128 -> 320`, which reads
+  like a GRU.  It is a single sparse int8 dense layer named `dec_gru_init`
+  (inputs 128, outputs 320, tanh); only `gru1..gru5` are recurrent.  The
+  `nn-layers.md` section 6 layer table now lists every layer and array name.
+* FARGAN's condition network uses the `cond_net_` prefix, but the whole
+  signal network uses `sig_net_` (including `sig_net_cond_gain_dense`,
+  `sig_net_gain_dense_out`, `sig_net_sig_dense_out`, ...).
+* `cond_net_pembed` is a lookup table; its bias must not be added.
+* `silk/00-overview.md` section 2: `recip` returns 0 for a final shift >= 32
+  (the main port already did; the clean-room code was updated).
+
+After fixing those in the clean-room tree, `NeuralPlc::with_weights` loads the
+real archive and the DRED sample packet's feature vector 0 matches the
+documented values within 4.8e-4 (`DRED feature 0 max diff: 0.00048160553`).
+
+The spec author also answered twelve wording questions (dOps layout, strict
+endpoints for the 5/10/20 ms loss rounding, loss-duration ordering, PLC
+analysis window, coarse-search criterion, per-channel LPC/decay, rebuild-tail
+flag, stereo-merge fallback, SILK conditional coding wording, sign table
+index, `recip` shift guard, DRED qmax symbol).  All are in `docs/spec` and the
+clean-room tree's copy was re-synced.
+
+`dOps` (big-endian) is now documented in `multistream.md` section 1.1: family
+3 is not defined for `dOps` and must be refused; Matroska's `CodecPrivate` is a
+normal little-endian `OpusHead` (verified: `cli/src/mka.rs` uses
+`OpusHead::parse`).  The main port's `parse_dops` was updated to refuse family
+3 as well.
+
 ### 3. Other clean-room findings
 
 * `OpusDecoder` gain, loss/FEC/transition handling: the clean-room stream

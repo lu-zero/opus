@@ -70,6 +70,11 @@ impl OpusHead {
         if data[0] != 0 {
             return Err(Error::InvalidConfig);
         }
+        // Family 3 is not defined for dOps: the box only has room for a
+        // channel mapping table, not a demixing matrix.
+        if data[10] == 3 {
+            return Err(Error::InvalidConfig);
+        }
         Self::from_fields(
             1, // dOps version 0 is the same header format as OpusHead 1
             data[1],
@@ -183,6 +188,9 @@ impl OpusHead {
     }
 
     /// Serialize as a `dOps` box payload (big-endian, like the box).
+    ///
+    /// Family 3 is not defined for `dOps`: the box has no room for a demixing
+    /// matrix, and [`parse_dops`](Self::parse_dops) refuses it.
     pub fn write_dops(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(11 + 2 + self.channels as usize);
         out.push(0); // dOps version
@@ -271,6 +279,14 @@ mod tests {
         assert_eq!(h.output_gain, -256);
         assert_eq!(h.mapping_family, 0);
         assert_eq!(h.write_dops(), dops);
+
+        // Family 3 is not defined for dOps.
+        let mut family3 = vec![0u8, 2, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 3];
+        family3.extend_from_slice(&[0u8; 32]);
+        assert_eq!(
+            OpusHead::parse_dops(&family3).unwrap_err(),
+            Error::InvalidConfig
+        );
     }
 
     #[test]
@@ -299,10 +315,13 @@ mod tests {
         assert_eq!(h.demixing_matrix, matrix);
         assert_eq!(h.write(), data);
 
+        // Family 3 is not defined for dOps, so a family 3 dOps can never be
+        // parsed back.
         let dops = h.write_dops();
-        let h2 = OpusHead::parse_dops(&dops).unwrap();
-        assert_eq!(h2.demixing_matrix, matrix);
-        assert_eq!(h2.write_dops(), dops);
+        assert_eq!(
+            OpusHead::parse_dops(&dops).unwrap_err(),
+            Error::InvalidConfig
+        );
 
         // A truncated matrix is rejected.
         assert_eq!(
