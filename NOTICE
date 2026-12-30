@@ -1,0 +1,52 @@
+This product includes specifications and data derived from the Opus codec,
+https://opus-codec.org/.
+
+The decoder in this repository is an independent implementation written from
+the behavioural specifications in docs/spec/ under the MIT license (see
+LICENSE).
+
+The specifications describe the Opus codec defined in RFC 6716 and updated by
+RFC 8251, with the container mappings of RFC 7845 and RFC 8486, and the
+experimental QEXT, DRED and neural PLC extensions of the reference
+implementation (libopus).
+
+RFC 6716 is an IETF document published by the IETF Trust.  Its copyright notice:
+
+    Copyright (c) 2012 IETF Trust and the persons identified as the
+    document authors.  All rights reserved.
+
+    This document is subject to BCP 78 and the IETF Trust's Legal
+    Provisions Relating to IETF Documents
+    (http://trustee.ietf.org/license-info) in effect on the date of
+    publication of this document.  Please review these documents
+    carefully, as they describe your rights and restrictions with respect
+    to this document.  Code Components extracted from this document must
+    include Simplified BSD License text as described in Section 4.e of
+    the Trust Legal Provisions and are provided without warranty as
+    described in the Simplified BSD License.
+
+    The licenses granted by the IETF Trust to this RFC under Section 3.c
+    of the Trust Legal Provisions shall also include the right to extract
+    text from Sections 1 through 8 and Appendix A and Appendix B of this
+    RFC and create derivative works from these extracts, and to copy,
+    publish, display and distribute such derivative works in any medium
+    and for any purpose, provided that no such derivative work shall be
+    presented, displayed or published in a manner that states or implies
+    that it is part of this RFC or any other IETF Document.
+
+RFC 8251, RFC 7845 and RFC 8486 are likewise documents of the IETF Trust.
+
+The numeric constant tables in src/silk/tables.rs, src/celt/tables.rs and
+src/dred_tables.rs are transcribed from the specification's JSON tables
+(docs/spec/silk/tables.json, docs/spec/celt/tables.json,
+docs/spec/dred-tables.json), whose values are the normative Opus constants of
+the codec.  The conformance data under tests/data/ was generated with libopus.
+
+libopus is Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
+Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
+Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon, and other
+contributors.  It is distributed under the 3-clause BSD license reproduced
+in COPYING.libopus.
+
+The Opus test vectors represented by tests/data/packets/ come from the
+official Opus test vector package.
