@@ -192,6 +192,7 @@ fn tdac_fold(out: &mut [f32], window: &[f32], overlap: usize) {
     tdac_fold_scalar(out, window, overlap);
 }
 
+#[allow(dead_code)] // scalar reference for non-accelerated targets and the tests
 fn tdac_fold_scalar(out: &mut [f32], window: &[f32], overlap: usize) {
     // SAFETY: the loop stays inside out[0..overlap] and window[0..overlap],
     // both guaranteed by the caller.

@@ -48,6 +48,9 @@ impl ProjectionMatrix {
             .iter()
             .find(|t| channels == t.channels || channels + 2 == t.channels)
             .ok_or(Error::Unsupported)?;
+        debug_assert_eq!(table.gain, 0, "ambisonic mixing matrices are unscaled");
+        let acn = (table.order + 1) * (table.order + 1);
+        debug_assert!(channels == acn || channels == acn + 2);
         let full = table.channels;
         let mut data = vec![0i16; channels * channels];
         // T = M^T, both column-wise: T_data[j*channels + i] = M_data[i*full + j].

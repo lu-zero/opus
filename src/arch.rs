@@ -43,7 +43,10 @@ pub(crate) fn has_rvv() -> bool {
 }
 
 /// Non-RISC-V targets never have RVV.
+///
+/// Kept on every target so call sites do not need their own cfg.
 #[cfg(not(target_arch = "riscv64"))]
+#[allow(dead_code)]
 pub(crate) fn has_rvv() -> bool {
     false
 }

@@ -158,6 +158,7 @@ impl KissFft {
         self.nfft
     }
 
+    #[allow(dead_code)] // used by the unit tests
     pub fn bitrev(&self, i: usize) -> usize {
         self.bitrev[i] as usize
     }
@@ -429,6 +430,7 @@ fn kf_bfly5(fout: &mut [f32], tw5: &[f32], fstride: usize, m: usize, n: usize, m
     }
 }
 
+#[allow(dead_code)] // scalar reference for non-accelerated targets and the tests
 fn kf_bfly5_scalar(fout: &mut [f32], fstride: usize, m: usize, n: usize, mm: usize) {
     let ya = twiddle(fstride * m);
     let yb = twiddle(fstride * 2 * m);

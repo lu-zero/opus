@@ -6,11 +6,21 @@ fn decode(in_slice: &[u8], stereo_out: bool) -> (Vec<f32>, Vec<f32>) {
     let p = Packet::parse(in_slice).unwrap();
     let mut silk = Silk::new(stereo_out);
     silk.setup(&p);
+    let channels = if stereo_out { 2 } else { 1 };
+    let mut pcm = vec![0f32; 5760 * channels];
+    let mut left = Vec::new();
+    let mut right = Vec::new();
     for frame in p.frames() {
         let mut rd = RangeDecoder::new(frame);
-        let _ = silk.decode(&mut rd).unwrap();
+        let n = silk.decode_frame(&mut rd, &mut pcm).unwrap();
+        left.extend(pcm[..n * channels].iter().step_by(channels));
+        if channels == 2 {
+            right.extend(pcm[..n * channels].iter().skip(1).step_by(2));
+        } else {
+            right.extend_from_slice(&pcm[..n]);
+        }
     }
-    (silk.left_outbuf.clone(), silk.right_outbuf.clone())
+    (left, right)
 }
 
 #[test]
@@ -228,17 +238,11 @@ fn compare_with_reference(
         }
         silk.setup(&p);
         let mut decoded = Vec::new();
+        let mut frame_buf = vec![0f32; 5760 * channels];
         for frame in p.frames() {
             let mut rd = RangeDecoder::new(frame);
-            let n = silk.decode(&mut rd).unwrap();
-            for i in 0..n {
-                if stereo {
-                    decoded.push(silk.left_outbuf[i]);
-                    decoded.push(silk.right_outbuf[i]);
-                } else {
-                    decoded.push(silk.left_outbuf[i]);
-                }
-            }
+            let n = silk.decode_frame(&mut rd, &mut frame_buf).unwrap();
+            decoded.extend_from_slice(&frame_buf[..n * channels]);
         }
         let ref_pcm: Vec<i16> = refr
             .pcm

@@ -314,6 +314,7 @@ impl Celt {
     }
 
     /// Decimation factor of the output stage (1 for 48 kHz output).
+    #[allow(dead_code)] // used by the unit tests
     pub fn downsample(&self) -> usize {
         self.downsample
     }
@@ -380,6 +381,7 @@ impl Celt {
     /// Decode one frame into `out`, adding to it.
     ///
     /// Uses the packet information saved by [`setup`](Self::setup).
+    #[allow(dead_code)] // convenience wrapper without QEXT, used by the unit tests
     pub fn decode_frame(&mut self, rd: &mut RangeDecoder, out: &mut [f32]) -> Result<usize> {
         self.decode_frame_with_qext(rd, None, out)
     }

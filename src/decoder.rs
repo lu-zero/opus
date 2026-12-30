@@ -282,7 +282,10 @@ impl OpusDecoder {
                 find_extension(&mut extension_iter, 124, frame_index)
             };
             #[cfg(not(feature = "qext"))]
-            let qext: Option<&[u8]> = None;
+            let qext: Option<&[u8]> = {
+                let _ = frame_index;
+                None
+            };
 
             // A frame of 0 or 1 byte is DTX or a dropped frame: libopus runs
             // PLC for it instead of decoding it.

@@ -343,10 +343,6 @@ pub struct Silk {
     /// (`DecControl.enable_deep_plc`).  Queued DRED features enable it even
     /// when this is false.
     deep_plc: bool,
-
-    /// Decoded output of the last [`Silk::decode`] call, deinterleaved.
-    pub left_outbuf: Vec<f32>,
-    pub right_outbuf: Vec<f32>,
 }
 
 impl Silk {
@@ -366,8 +362,6 @@ impl Silk {
             started: false,
             api_hz: 48000,
             deep_plc: false,
-            left_outbuf: vec![0.0; 960],
-            right_outbuf: vec![0.0; 960],
         }
     }
 
@@ -383,11 +377,6 @@ impl Silk {
     /// Set the output sample rate (8, 12, 16, 24 or 48 kHz).
     pub fn set_sample_rate(&mut self, hz: usize) {
         self.api_hz = hz;
-    }
-
-    /// Output sample rate in Hz.
-    pub fn sample_rate(&self) -> usize {
-        self.api_hz
     }
 
     pub fn flush(&mut self) {
@@ -419,6 +408,7 @@ impl Silk {
     ///
     /// `out` must hold at least `payload_ms * api_hz / 1000 * channels`
     /// samples.  Returns the number of samples per channel.
+    #[allow(dead_code)] // convenience wrapper without deep PLC, used by the tests
     pub fn decode_frame(&mut self, rd: &mut RangeDecoder, out: &mut [f32]) -> Result<usize> {
         self.decode_frame_with_dred(rd, out, None)
     }
@@ -447,6 +437,7 @@ impl Silk {
     /// `silk_Decode` does when it is handed the whole packet duration.  (The
     /// public libopus API only reconstructs one frame per `decode_fec` call;
     /// the core can combine this with [`Silk::conceal`] to reproduce that.)
+    #[allow(dead_code)] // convenience wrapper without deep PLC, used by the tests
     pub fn decode_frame_fec(&mut self, rd: &mut RangeDecoder, out: &mut [f32]) -> Result<usize> {
         self.decode_frame_fec_with_dred(rd, out, None)
     }
@@ -745,39 +736,13 @@ impl Silk {
         Ok(frames_per_packet * n_samples_out)
     }
 
-    /// Compatibility entry point used by the core decoder: decodes one Opus
-    /// frame and leaves the result in [`Silk::left_outbuf`] /
-    /// [`Silk::right_outbuf`].
-    pub fn decode(&mut self, rd: &mut RangeDecoder) -> Result<usize> {
-        let samples = self.payload_ms * self.api_hz / 1000;
-        let channels = self.channels_api;
-        let mut pcm = vec![0f32; samples * channels];
-        let n = self.decode_frame(rd, &mut pcm)?;
-
-        self.left_outbuf.clear();
-        self.right_outbuf.clear();
-        self.left_outbuf.resize(n, 0.0);
-        self.right_outbuf.resize(n, 0.0);
-        if channels == 2 {
-            for i in 0..n {
-                self.left_outbuf[i] = pcm[2 * i];
-                self.right_outbuf[i] = pcm[2 * i + 1];
-            }
-        } else {
-            // The core downmixes mono output as 0.5 * (left + right); make
-            // that reproduce the single decoded channel.
-            self.left_outbuf.copy_from_slice(&pcm[..n]);
-            self.right_outbuf.copy_from_slice(&pcm[..n]);
-        }
-        Ok(n)
-    }
-
     /// Conceal a lost packet: generate `samples` samples per channel of
     /// interleaved f32 output at the API rate, like [`Silk::decode_frame`].
     ///
     /// This is `silk_Decode` with `lostFlag == FLAG_PACKET_LOST`: PLC, comfort
     /// noise and the glue-frames logic, using the configuration of the last
     /// decoded packet.  Returns the number of samples per channel written.
+    #[allow(dead_code)] // convenience wrapper without deep PLC, used by the tests
     pub fn conceal(&mut self, out: &mut [f32], samples: usize) -> Result<usize> {
         self.conceal_with_dred(out, samples, None)
     }
