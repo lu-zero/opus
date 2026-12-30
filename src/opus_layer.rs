@@ -160,6 +160,29 @@ pub struct OpusDecoder {
     qext_enabled: bool,
 }
 
+/// Whether switching to `mode` after `prev` needs a concealment cross-fade.
+fn needs_transition(mode: Mode, prev: Option<Mode>, redundancy: bool) -> bool {
+    match (mode, prev) {
+        (Mode::CeltOnly, Some(Mode::SilkOnly)) | (Mode::CeltOnly, Some(Mode::Hybrid))
+            if !redundancy =>
+        {
+            true
+        }
+        (Mode::SilkOnly, Some(Mode::CeltOnly)) | (Mode::Hybrid, Some(Mode::CeltOnly)) => true,
+        _ => false,
+    }
+}
+
+/// Multiply an interleaved buffer by the output gain (Q7.8 dB).
+fn apply_output_gain(gain: i32, buf: &mut [f32]) {
+    if gain != 0 {
+        let factor = gain_factor(gain);
+        for v in buf.iter_mut() {
+            *v *= factor;
+        }
+    }
+}
+
 impl OpusDecoder {
     /// Create a new Opus decoder.
     ///
@@ -544,7 +567,6 @@ impl OpusDecoder {
             }
             // For the following frames of the same packet, the previous mode is
             // updated by decode_frame / conceal.
-            let _ = idx;
         }
         self.last_range = final_range;
         Ok(total)
@@ -689,15 +711,8 @@ impl OpusDecoder {
                 .conceal(s48, start_band, end_band, stream_channels, channels, r, out);
         }
         // Apply gain to the concealed output.
-        if self.gain != 0 {
-            let factor = gain_factor(self.gain);
-            for v in out[..samples * channels].iter_mut() {
-                *v *= factor;
-            }
-        }
-        // Transition concealment leaves prev mode unchanged and clears the
-        // redundancy flag.
-        self.redundancy = false;
+        apply_output_gain(self.gain, &mut out[..samples * channels]);
+        // The caller updates `prev_mode` and `redundancy`.
     }
 
     /// Decode the FEC copy of a packet.
@@ -816,15 +831,7 @@ impl OpusDecoder {
         let old_prev = self.prev_mode;
         let old_red = self.redundancy;
 
-        let transition = match (params.mode, old_prev) {
-            (Mode::CeltOnly, Some(Mode::SilkOnly)) | (Mode::CeltOnly, Some(Mode::Hybrid))
-                if !old_red =>
-            {
-                true
-            }
-            (Mode::SilkOnly, Some(Mode::CeltOnly)) | (Mode::Hybrid, Some(Mode::CeltOnly)) => true,
-            _ => false,
-        };
+        let transition = needs_transition(params.mode, old_prev, old_red);
         let mut t_buf: Vec<f32> = Vec::new();
         let mut t_len = 0usize;
         if transition && params.mode == Mode::CeltOnly {
@@ -892,12 +899,7 @@ impl OpusDecoder {
         if transition && t_len > 0 {
             self.mix_transition(&t_buf, t_len, n_out_frame, out);
         }
-        if self.gain != 0 {
-            let factor = gain_factor(self.gain);
-            for v in out[..n_out_frame * channels].iter_mut() {
-                *v *= factor;
-            }
-        }
+        apply_output_gain(self.gain, &mut out[..n_out_frame * channels]);
         self.prev_mode = Some(params.mode);
         self.redundancy = false;
         Ok(main_range)
@@ -967,15 +969,7 @@ impl OpusDecoder {
         let old_red = self.redundancy;
         let mode = params.mode;
 
-        let transition = match (mode, old_prev) {
-            (Mode::CeltOnly, Some(Mode::SilkOnly)) | (Mode::CeltOnly, Some(Mode::Hybrid))
-                if !old_red =>
-            {
-                true
-            }
-            (Mode::SilkOnly, Some(Mode::CeltOnly)) | (Mode::Hybrid, Some(Mode::CeltOnly)) => true,
-            _ => false,
-        };
+        let transition = needs_transition(mode, old_prev, old_red);
         let mut t_buf: Vec<f32> = Vec::new();
         let mut t_len = 0usize;
 
@@ -1075,11 +1069,6 @@ impl OpusDecoder {
             silk_range_after_step4 = rd.final_range();
         } else {
             silk_range_after_step4 = 0;
-        }
-
-        // If there is a redundant frame, this frame is no longer a transition.
-        if has_red {
-            // transition is no longer applied in step 11.
         }
 
         // Step 5: SILK or hybrid with a transition: conceal with CELT (old
@@ -1236,12 +1225,7 @@ impl OpusDecoder {
         }
 
         // Step 12: apply gain.
-        if self.gain != 0 {
-            let factor = gain_factor(self.gain);
-            for v in out[..n_out_frame * channels].iter_mut() {
-                *v *= factor;
-            }
-        }
+        apply_output_gain(self.gain, &mut out[..n_out_frame * channels]);
 
         // Step 13: final range and state update.
         let final_range = if l_current <= 1 {

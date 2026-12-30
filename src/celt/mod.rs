@@ -36,8 +36,8 @@ pub struct CeltDecoder {
     energy_extra: [[f32; 14]; 2],
     synth: SynthState,
     noise_seed: u32,
-    phase_inversion_disabled: bool,
-    phase_inversion_configured: bool,
+    /// `None` means automatic: disabled for one output channel, enabled for two.
+    phase_inversion_disabled: Option<bool>,
     last_kind: FrameKind,
     loss_duration: u32,
     holdoff: bool,
@@ -67,8 +67,7 @@ impl CeltDecoder {
             energy_extra: [[0.0; 14]; 2],
             synth: SynthState::default(),
             noise_seed: 0,
-            phase_inversion_disabled: false,
-            phase_inversion_configured: false,
+            phase_inversion_disabled: None,
             last_kind: FrameKind::None,
             loss_duration: 0,
             holdoff: true,
@@ -84,11 +83,9 @@ impl CeltDecoder {
 
     /// Full reset of the decoder state.
     pub fn reset(&mut self) {
-        let disabled = self.phase_inversion_disabled;
-        let configured = self.phase_inversion_configured;
+        let phase = self.phase_inversion_disabled;
         *self = Self::new();
-        self.phase_inversion_disabled = disabled;
-        self.phase_inversion_configured = configured;
+        self.phase_inversion_disabled = phase;
     }
 
     /// Final range state of the last decoded or concealed CELT frame.
@@ -105,8 +102,7 @@ impl CeltDecoder {
     /// count (the Opus layer sets the default: disabled for mono, enabled for
     /// stereo).
     pub fn set_phase_inversion_disabled(&mut self, disabled: bool) {
-        self.phase_inversion_disabled = disabled;
-        self.phase_inversion_configured = true;
+        self.phase_inversion_disabled = Some(disabled);
     }
 
     /// Decode one CELT frame, adding the result to `out`.
@@ -251,11 +247,9 @@ impl CeltDecoder {
             &allocation,
         );
 
-        let phase_disabled = if self.phase_inversion_configured {
-            self.phase_inversion_disabled
-        } else {
-            output_channels == 1
-        };
+        let phase_disabled = self
+            .phase_inversion_disabled
+            .unwrap_or(output_channels == 1);
         let payload = qext.filter(|p| !p.is_empty() && p.len() <= 12000);
         let mut xrd = payload.map(RangeDecoder::new);
         let mut qinfo = None;
