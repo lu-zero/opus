@@ -1,0 +1,24 @@
+This product includes software derived from the Opus reference
+implementation (libopus), https://opus-codec.org/.
+
+The decoder in this repository is a Rust port of the algorithms, tables and
+bitstream logic in libopus.  Portions of src/ (the SILK and CELT decoders,
+the range coder, packet framing, DRED inference), the generated tables
+(src/celt/tables.rs, src/silk/tables.rs, src/ambisonic_tables.rs,
+src/dred_rdovae_data.rs) and the reference test data under tests/data/ are
+derived from libopus and from the Opus model data distributed by the Opus
+project.
+
+libopus is Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
+Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
+Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon, and other
+contributors.  It is distributed under the 3-clause BSD license reproduced
+in COPYING.libopus.
+
+The Opus test vectors in assets/ come from the official Opus test vector
+package.
+
+Original code in this repository is licensed under the MIT license (see
+LICENSE).  Because of the derived portions, the combined work is distributed
+under "MIT AND BSD-3-Clause": the BSD copyright notice and permission notice
+in COPYING.libopus must be retained in source and binary distributions.
