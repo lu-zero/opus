@@ -1,24 +1,55 @@
+[workspace]
+members = ["cli"]
+
 [package]
 name = "opus"
 version = "0.1.0"
 authors = ["Luca Barbato <lu_zero@gentoo.org>"]
-license = "MIT"
-description = "Pure-rust opus decoder"
+license = "MIT AND BSD-3-Clause"
+description = "Pure-rust Opus decoder"
 repository = "https://github.com/rust-av/opus"
 readme = "README.md"
 keywords = ["opus"]
-edition = "2018"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+default = []
+# C API (see include/opus_rs.h and docs/C-API.md).
+capi = []
+# Experimental quality extension (extension ID 124).
+qext = []
+# rust-av integration (kept out of the core codec).
+rustav = ["dep:av-codec", "dep:av-data"]
 
 [dependencies]
-av-bitstream = { git = "https://github.com/rust-av/rust-av" }
-av-codec = "0.2.2"
-av-data = "0.3.0"
+av-codec = { version = "0.2.2", optional = true }
+av-data = { version = "0.3.0", optional = true }
 num-complex = "0.4"
-log = "0.4"
-integer-sqrt = "0.1.2"
 
 [dev-dependencies]
-av-format = "0.3.0"
+av-format = "0.7"
 matroska = { git = "https://github.com/rust-av/matroska" }
-interpolate_name = "0.2"
-pretty_assertions = "1.2"
+
+# cargo-c C API packaging.  The library is deliberately named opus_rs so it
+# can be installed next to the reference libopus.
+[package.metadata.capi]
+min_version = "0.10.0"
+
+[package.metadata.capi.header]
+name = "opus_rs"
+generation = false
+subdirectory = "opus-rs"
+
+[package.metadata.capi.library]
+name = "opus_rs"
+install_subdir = "opus-rs"
+
+[package.metadata.capi.pkg_config]
+name = "opus-rs"
+filename = "opus-rs"
+
+[package.metadata.capi.install.include]
+asset = [{ from = "include/opus_rs.h", to = "opus-rs" }]
