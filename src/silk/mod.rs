@@ -458,20 +458,20 @@ impl SilkDecoder {
     ) {
         let fo = output_rate / 1000;
         if channels == 2 && stream_channels == 2 {
-            let l = self.mid.resampler.process(left, fs_khz, fo);
-            let r = self.side.resampler.process(right, fs_khz, fo);
-            write_interleaved(out, out_pos, &l, &r, 2);
+            let l = self.mid.resampler.process_ref(left, fs_khz, fo);
+            let r = self.side.resampler.process_ref(right, fs_khz, fo);
+            write_interleaved(out, out_pos, l, r, 2);
         } else {
-            let m = self.mid.resampler.process(left, fs_khz, fo);
+            let m = self.mid.resampler.process_ref(left, fs_khz, fo);
             if channels == 2 {
                 if mono_after_stereo {
-                    let r = self.side.resampler.process(left, fs_khz, fo);
-                    write_interleaved(out, out_pos, &m, &r, 2);
+                    let r = self.side.resampler.process_ref(left, fs_khz, fo);
+                    write_interleaved(out, out_pos, m, r, 2);
                 } else {
-                    write_interleaved(out, out_pos, &m, &m, 2);
+                    write_interleaved(out, out_pos, m, m, 2);
                 }
             } else {
-                write_interleaved(out, out_pos, &m, &[], 1);
+                write_interleaved(out, out_pos, m, &[], 1);
             }
         }
     }

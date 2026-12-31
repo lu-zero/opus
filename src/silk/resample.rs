@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use super::arith::{lim16, mul16, rnd, rnd64};
+use super::arith::{lim16, mul16, rnd};
 use super::tables::{
     RESAMPLER_UP, RSD_12_8_FIR, RSD_12_8_RECURSIVE, RSD_16_12_FIR, RSD_16_12_RECURSIVE,
     RSD_16_8_FIR, RSD_16_8_RECURSIVE,
@@ -12,14 +12,14 @@ use super::tables::{
 ///
 /// The first four taps multiply `h[lo .. lo+4]`, the last four multiply
 /// `h[lo+4 .. lo+8]` (the reversed second filter row).
-fn fractional_fir_coefficients() -> &'static [[i32; 8]; 12] {
-    static COEFFICIENTS: OnceLock<[[i32; 8]; 12]> = OnceLock::new();
+fn fractional_fir_coefficients() -> &'static [[i16; 8]; 12] {
+    static COEFFICIENTS: OnceLock<[[i16; 8]; 12]> = OnceLock::new();
     COEFFICIENTS.get_or_init(|| {
-        let mut table = [[0i32; 8]; 12];
+        let mut table = [[0i16; 8]; 12];
         for (f, row) in table.iter_mut().enumerate() {
             for k in 0..4 {
-                row[k] = super::tables::RESAMPLER_FRACTION[f][k];
-                row[4 + k] = super::tables::RESAMPLER_FRACTION[11 - f][3 - k];
+                row[k] = super::tables::RESAMPLER_FRACTION[f][k] as i16;
+                row[4 + k] = super::tables::RESAMPLER_FRACTION[11 - f][3 - k] as i16;
             }
         }
         table
@@ -33,12 +33,16 @@ pub struct Resampler {
     delay: usize,
     delay_line: Vec<i32>,
     delay_pos: usize,
-    // The doubled-rate signal and the recursive downsampler signal include
-    // zero padding so that negative indices are well defined at the start.
-    h_hist: Vec<i32>,
+    // The doubled-rate signal (16-bit samples) and the recursive downsampler
+    // signal include zero padding so that negative indices are defined.
+    h_hist: Vec<i16>,
     y_hist: Vec<i32>,
     up_state: [[i32; 3]; 2],
     down_state: [i32; 2],
+    // Reusable buffers for the decoder's internal path.
+    delay_buf: Vec<i32>,
+    out_buf: Vec<i32>,
+    frac_table: [u8; 97],
 }
 
 impl Resampler {
@@ -53,6 +57,9 @@ impl Resampler {
             y_hist: Vec::new(),
             up_state: [[0; 3]; 2],
             down_state: [0; 2],
+            delay_buf: Vec::new(),
+            out_buf: Vec::new(),
+            frac_table: [0; 97],
         }
     }
 
@@ -69,62 +76,101 @@ impl Resampler {
         self.delay = delay(fs, fo);
         self.delay_line = vec![0; self.delay];
         self.delay_pos = 0;
-        self.h_hist = if fo > fs { vec![0; 8] } else { Vec::new() };
+        self.h_hist = if fo > fs { vec![0i16; 8] } else { Vec::new() };
         let e = downsampler_shape(fs, fo)
             .map(|shape| shape.width())
             .unwrap_or(0);
         self.y_hist = if fo < fs { vec![0; 2 * e] } else { Vec::new() };
         self.up_state = [[0; 3]; 2];
         self.down_state = [0; 2];
+        self.delay_buf.clear();
+        self.out_buf.clear();
+        if fo > fs {
+            for (rem, slot) in self.frac_table.iter_mut().enumerate().take(fo as usize) {
+                *slot = (12 * rem / fo as usize) as u8;
+            }
+        }
     }
 
-    /// Resample one SILK frame.  The input and output are at `fs` and `fo`
-    /// Hz respectively; all rates are in kHz in the specification tables.
-    pub fn process(&mut self, input: &[i32], fs: u32, fo: u32) -> Vec<i32> {
+    /// Resample one SILK frame into the internal reusable output buffer.
+    ///
+    /// The returned slice is valid until the next call on this resampler.
+    pub fn process_ref(&mut self, input: &[i32], fs: u32, fo: u32) -> &[i32] {
         self.ensure_rate(fs, fo);
-        let delayed = self.delay_input(input);
+        let delayed_buf = if self.delay == 0 {
+            None
+        } else {
+            let mut buf = std::mem::take(&mut self.delay_buf);
+            buf.clear();
+            buf.reserve(input.len());
+            let d = self.delay;
+            for &x in input {
+                let v = self.delay_line[self.delay_pos];
+                self.delay_line[self.delay_pos] = x;
+                self.delay_pos += 1;
+                if self.delay_pos == d {
+                    self.delay_pos = 0;
+                }
+                buf.push(v);
+            }
+            Some(buf)
+        };
+        {
+            let delayed: &[i32] = match &delayed_buf {
+                Some(buf) => buf,
+                None => input,
+            };
+            self.resample_delayed(delayed, fs, fo);
+        }
+        if let Some(buf) = delayed_buf {
+            self.delay_buf = buf;
+        }
+        &self.out_buf
+    }
+
+    /// Resample one SILK frame and return an owned vector.
+    ///
+    /// The input and output are at `fs` and `fo` Hz respectively; all rates
+    /// are in kHz in the specification tables.
+    #[allow(dead_code)]
+    pub fn process(&mut self, input: &[i32], fs: u32, fo: u32) -> Vec<i32> {
+        self.process_ref(input, fs, fo).to_vec()
+    }
+
+    fn resample_delayed(&mut self, delayed: &[i32], fs: u32, fo: u32) {
+        self.out_buf.clear();
         if fs == fo {
-            return delayed;
+            self.out_buf.extend_from_slice(delayed);
+            return;
         }
         if fo == 2 * fs {
-            let mut h = Vec::with_capacity(2 * delayed.len());
-            for &x in &delayed {
-                Self::double_sample(&mut self.up_state, x, &mut h);
+            let out = &mut self.out_buf;
+            out.reserve(2 * delayed.len());
+            for &x in delayed {
+                Self::double_sample_i32(&mut self.up_state, x, out);
             }
-            return h;
+            return;
         }
         if fo > fs {
             let base = self.h_hist.len();
             self.h_hist.reserve(2 * delayed.len());
-            for &x in &delayed {
-                Self::double_sample(&mut self.up_state, x, &mut self.h_hist);
+            for &x in delayed {
+                Self::double_sample_i16(&mut self.up_state, x, &mut self.h_hist);
             }
             let fo_usize = fo as usize;
             let n_out = delayed.len() * fo_usize / fs as usize;
-            let mut frac_table = [0usize; 97];
-            for (rem, slot) in frac_table.iter_mut().enumerate().take(fo_usize) {
-                *slot = 12 * rem / fo_usize;
-            }
-            let mut out = Vec::with_capacity(n_out);
-            let mut j = 0usize;
-            let mut rem = 0usize;
-            let delta = 2 * fs as usize;
-            let h_hist = &self.h_hist;
+            let frac_table = self.frac_table;
             let coefficients = fractional_fir_coefficients();
-            for _ in 0..n_out {
-                let f = frac_table[rem];
-                let coeff = &coefficients[f];
-                let idx = base + j;
-                // The zero-padded history has at least 8 samples before `base`.
-                let lo = idx - 8;
-                let v = crate::simd::fir8_dot(&h_hist[lo..lo + 8], coeff);
-                out.push(lim16(rnd64(v, 15) as i32));
-                rem += delta;
-                while rem >= fo_usize {
-                    rem -= fo_usize;
-                    j += 1;
-                }
-            }
+            crate::simd::silk_upsample_fir(
+                &self.h_hist,
+                base,
+                coefficients,
+                &frac_table,
+                fo_usize,
+                fs as usize,
+                n_out,
+                &mut self.out_buf,
+            );
             // Only the last 8 doubled-rate samples are needed by the next
             // frame's lookback window.
             let keep = 8;
@@ -133,7 +179,7 @@ impl Resampler {
                 self.h_hist.copy_within(end - keep..end, 0);
                 self.h_hist.truncate(keep);
             }
-            return out;
+            return;
         }
 
         let shape = downsampler_shape(fs, fo).unwrap();
@@ -141,7 +187,7 @@ impl Resampler {
         let e = shape.width();
         let q = shape.rows();
         let base = self.y_hist.len();
-        for &x in &delayed {
+        for &x in delayed {
             let y = self.down_state[0].wrapping_add(x << 8);
             let z = y.wrapping_shl(2);
             let old_m1 = self.down_state[1];
@@ -152,7 +198,8 @@ impl Resampler {
         let fo_usize = fo as usize;
         let fs_usize = fs as usize;
         let n_out = delayed.len() * fo_usize / fs_usize;
-        let mut out = Vec::with_capacity(n_out);
+        let out = &mut self.out_buf;
+        out.reserve(n_out);
         let mut j = 0usize;
         let mut rem = 0usize;
         let y_hist = &self.y_hist;
@@ -191,29 +238,10 @@ impl Resampler {
             self.y_hist.copy_within(end - keep..end, 0);
             self.y_hist.truncate(keep);
         }
-        out
-    }
-
-    fn delay_input(&mut self, input: &[i32]) -> Vec<i32> {
-        if self.delay == 0 {
-            return input.to_vec();
-        }
-        let mut out = Vec::with_capacity(input.len());
-        let d = self.delay;
-        for &x in input {
-            let v = self.delay_line[self.delay_pos];
-            self.delay_line[self.delay_pos] = x;
-            self.delay_pos += 1;
-            if self.delay_pos == d {
-                self.delay_pos = 0;
-            }
-            out.push(v);
-        }
-        out
     }
 
     #[inline]
-    fn double_sample(up_state: &mut [[i32; 3]; 2], x: i32, h: &mut Vec<i32>) {
+    fn double_sample_i32(up_state: &mut [[i32; 3]; 2], x: i32, h: &mut Vec<i32>) {
         for g in 0..2 {
             let mut y = x << 10;
             for j in 0..3 {
@@ -224,6 +252,21 @@ impl Resampler {
                 up_state[g][j] = old_y.wrapping_add(xx);
             }
             h.push(lim16(rnd(y, 10)));
+        }
+    }
+
+    #[inline]
+    fn double_sample_i16(up_state: &mut [[i32; 3]; 2], x: i32, h: &mut Vec<i16>) {
+        for g in 0..2 {
+            let mut y = x << 10;
+            for j in 0..3 {
+                let old_y = y;
+                let u = y.wrapping_sub(up_state[g][j]);
+                let xx = mul16(u, RESAMPLER_UP[g][j]).wrapping_add(if j == 2 { u } else { 0 });
+                y = up_state[g][j].wrapping_add(xx);
+                up_state[g][j] = old_y.wrapping_add(xx);
+            }
+            h.push(lim16(rnd(y, 10)) as i16);
         }
     }
 }

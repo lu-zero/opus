@@ -376,3 +376,14 @@ fn qext_one_byte_payload_is_accepted() {
         .unwrap();
     assert_eq!(added, 120);
 }
+
+#[test]
+fn pvq_single_pulse_order() {
+    for n in 1..=8usize {
+        let all = enumerate_pvq(n, 1);
+        assert_eq!(all.len(), pvq::vector_count(n, 1) as usize);
+        for (index, want) in all.iter().enumerate() {
+            assert_eq!(&pvq::unrank_vector(index as u128, n, 1), want);
+        }
+    }
+}

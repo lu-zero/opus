@@ -78,10 +78,196 @@ fn main() {
         cases += 1;
     }
 
+    // postfilter constant-tap loop
+    for &len in &[32usize, 33, 40, 47, 64, 127] {
+        for &period in &[15usize, 16, 31] {
+            if len < period + 8 {
+                continue;
+            }
+            let base: Vec<f32> = (0..len)
+                .map(|_| ((xorshift(&mut state) as f32) / 4294967296.0) * 2.0 - 1.0)
+                .collect();
+            let start = period + 2 + (len % 5);
+            let end = len - (len % 3);
+            if end <= start {
+                continue;
+            }
+            let mut scalar = base.clone();
+            let mut got = base.clone();
+            simd::postfilter_comb_add_scalar(
+                &mut scalar,
+                start,
+                end,
+                period,
+                0.46875,
+                0.3066406250,
+                0.21704062,
+                0.12963867,
+            );
+            simd::postfilter_comb_add(
+                &mut got,
+                start,
+                end,
+                period,
+                0.46875,
+                0.3066406250,
+                0.21704062,
+                0.12963867,
+            );
+            for i in 0..len {
+                assert_eq!(scalar[i].to_bits(), got[i].to_bits());
+            }
+            cases += 1;
+        }
+    }
+
+    // postfilter cross-fade loop
+    let mut w_sq = [0.0f32; 120];
+    for n in 0..120 {
+        let x = std::f32::consts::PI * (n as f32 + 0.5) / 240.0;
+        let w = (std::f32::consts::FRAC_PI_2 * x.sin() * x.sin()).sin();
+        w_sq[n] = w * w;
+    }
+    for &len in &[40usize, 64, 65, 127] {
+        for &(fp, tp) in &[(15usize, 15usize), (15, 31), (31, 16)] {
+            let base: Vec<f32> = (0..len)
+                .map(|_| ((xorshift(&mut state) as f32) / 4294967296.0) * 2.0 - 1.0)
+                .collect();
+            let start = fp.max(tp) + 2;
+            for &end in &[start + 1, start + 3, start + 4, start + 7, len] {
+                if end > len || end <= start || end > 120 {
+                    continue;
+                }
+                let mut scalar = base.clone();
+                let mut got = base.clone();
+                simd::postfilter_crossfade_add_scalar(
+                    &mut scalar,
+                    start,
+                    end,
+                    0,
+                    fp,
+                    0.46875,
+                    0.3066406250,
+                    0.21704062,
+                    0.12963867,
+                    tp,
+                    0.28125,
+                    0.7998046875,
+                    0.1000976562,
+                    0.0,
+                    &w_sq,
+                );
+                simd::postfilter_crossfade_add(
+                    &mut got,
+                    start,
+                    end,
+                    0,
+                    fp,
+                    0.46875,
+                    0.3066406250,
+                    0.21704062,
+                    0.12963867,
+                    tp,
+                    0.28125,
+                    0.7998046875,
+                    0.1000976562,
+                    0.0,
+                    &w_sq,
+                );
+                for i in 0..len {
+                    assert_eq!(scalar[i].to_bits(), got[i].to_bits());
+                }
+                cases += 1;
+            }
+        }
+    }
+
+    // overlap-add / TDAC
+    for &count in &[0usize, 1, 2, 3, 4, 5, 17, 60] {
+        for &base_at in &[0usize, 5, 17] {
+            let len = base_at + 120;
+            let hist: Vec<f32> = (0..len)
+                .map(|_| ((xorshift(&mut state) as f32) / 4294967296.0) * 2000.0 - 1000.0)
+                .collect();
+            let tails: Vec<f32> = (0..count)
+                .map(|_| ((xorshift(&mut state) as f32) / 4294967296.0) * 2000.0 - 1000.0)
+                .collect();
+            let mut scalar = hist.clone();
+            let mut got = hist.clone();
+            simd::overlap_add_scalar(&mut scalar, base_at, &tails, &w_full_window(), count);
+            simd::overlap_add(&mut got, base_at, &tails, &w_full_window(), count);
+            for i in 0..len {
+                assert_eq!(scalar[i].to_bits(), got[i].to_bits());
+            }
+            cases += 1;
+        }
+    }
+
+    // SILK fractional upsampler FIR
+    let mut coefficients = [[0i16; 8]; 12];
+    for f in 0..12 {
+        for k in 0..4 {
+            coefficients[f][k] = av_opus::silk::tables::RESAMPLER_FRACTION[f][k] as i16;
+            coefficients[f][4 + k] =
+                av_opus::silk::tables::RESAMPLER_FRACTION[11 - f][3 - k] as i16;
+        }
+    }
+    for &(fs, fo) in &[(8usize, 48usize), (12, 48), (16, 48), (8, 24), (16, 24)] {
+        let mut frac_table = [0u8; 97];
+        for rem in 0..fo {
+            frac_table[rem] = (12 * rem / fo) as u8;
+        }
+        for &input_len in &[1usize, 2, 5, 40] {
+            let base_at = 8usize;
+            let mut h = vec![0i16; base_at + 2 * input_len];
+            for value in h.iter_mut().skip(base_at) {
+                *value = (xorshift(&mut state) >> 16) as i16;
+            }
+            let n_out = input_len * fo / fs;
+            let mut scalar = Vec::new();
+            let mut got = Vec::new();
+            simd::silk_upsample_fir_scalar(
+                &h,
+                base_at,
+                &coefficients,
+                &frac_table,
+                fo,
+                fs,
+                n_out,
+                &mut scalar,
+            );
+            simd::silk_upsample_fir(
+                &h,
+                base_at,
+                &coefficients,
+                &frac_table,
+                fo,
+                fs,
+                n_out,
+                &mut got,
+            );
+            assert_eq!(scalar.len(), n_out);
+            assert_eq!(scalar.len(), got.len());
+            for i in 0..n_out {
+                assert_eq!(scalar[i], got[i]);
+            }
+            cases += 1;
+        }
+    }
+
     println!(
         "simd_verify: ok cases={} neon={} rvv={}",
         cases,
         simd::has_neon(),
         simd::rvv_available()
     );
+}
+
+fn w_full_window() -> [f32; 120] {
+    let mut w = [0.0f32; 120];
+    for n in 0..120 {
+        let x = std::f32::consts::PI * (n as f32 + 0.5) / 240.0;
+        w[n] = (std::f32::consts::FRAC_PI_2 * x.sin() * x.sin()).sin();
+    }
+    w
 }

@@ -12,6 +12,17 @@ use super::tables::{COST_DATA, COST_INDEX};
 // beyond the 32-bit domain instead of saturating them there.
 const CAP: u128 = u128::MAX / 4;
 
+fn inv_sqrt_table() -> &'static [f32; 16385] {
+    static TABLE: OnceLock<[f32; 16385]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0.0f32; 16385];
+        for (i, slot) in table.iter_mut().enumerate().skip(1) {
+            *slot = 1.0f32 / (i as f32).sqrt();
+        }
+        table
+    })
+}
+
 #[inline]
 pub fn pulses(q: usize) -> usize {
     if q < 8 {
@@ -255,6 +266,19 @@ pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
             out[pos..n].fill(0);
             return;
         }
+        if remaining == 1 {
+            let len = n - pos;
+            if (index as u64) < 2 * len as u64 {
+                out[pos..n].fill(0);
+                let idx = index as usize;
+                if idx < len {
+                    out[pos + idx] = 1;
+                } else {
+                    out[pos + (len - 1 - (idx - len))] = -1;
+                }
+                return;
+            }
+        }
         let r = n - 1 - pos;
         let urow = &t.u[r * stride..(r + 1) * stride];
         // U(r, remaining) = (V(r, remaining) + V(r+1, remaining)) / 2,
@@ -269,13 +293,26 @@ pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
         let (chosen, chosen_below) = if r == 0 {
             (remaining, 0u32)
         } else if index < urow[max_kk] {
-            // Most PVQ coordinates have magnitude 0 (kk = max_kk) or 1, so
-            // walking down from max_kk is usually one or two iterations and
-            // sums to O(k) over the whole vector.
-            let mut kk = max_kk;
-            while kk > 0 && index < urow[kk - 1] {
-                kk -= 1;
-            }
+            let avg_magnitude = remaining / (r + 1).max(1);
+            let kk = if avg_magnitude <= 4 {
+                let mut kk = max_kk;
+                while kk > 0 && index < urow[kk - 1] {
+                    kk -= 1;
+                }
+                kk
+            } else {
+                let mut lo = 0usize;
+                let mut hi = max_kk;
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if index < urow[mid] {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                lo
+            };
             let below = if kk == 0 { 0 } else { urow[kk - 1] };
             (remaining - kk, below)
         } else {
@@ -351,15 +388,16 @@ pub fn normalize_and_spread_with_k(
     if n == 0 {
         return;
     }
-    let mut energy = 0.0f32;
+    let mut energy = 0u64;
     for &v in y {
-        let vf = v as f32;
-        energy += vf * vf;
+        energy += (v as i64 * v as i64) as u64;
     }
-    let scale = if energy > 0.0 {
-        gain / energy.sqrt()
-    } else {
+    let scale = if energy == 0 {
         0.0
+    } else if energy <= 16384 {
+        gain * inv_sqrt_table()[energy as usize]
+    } else {
+        gain / (energy as f32).sqrt()
     };
     crate::simd::pvq_scale(y, scale, out);
 
@@ -466,4 +504,21 @@ pub fn window() -> [f32; 120] {
 #[inline]
 pub(crate) fn window_ref() -> &'static [f32; 120] {
     window_cached()
+}
+
+fn window_sq_cached() -> &'static [f32; 120] {
+    static WINDOW_SQ: OnceLock<[f32; 120]> = OnceLock::new();
+    WINDOW_SQ.get_or_init(|| {
+        let w = window_cached();
+        let mut sq = [0.0f32; 120];
+        for i in 0..120 {
+            sq[i] = w[i] * w[i];
+        }
+        sq
+    })
+}
+
+#[inline]
+pub(crate) fn window_sq_ref() -> &'static [f32; 120] {
+    window_sq_cached()
 }

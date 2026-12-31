@@ -110,7 +110,9 @@ impl CeltDecoder {
                 } else {
                     0.0
                 };
-                let amp = 2.0f32.powf((self.energy[c][i] + ENERGY_MEAN[i] as f32 / 16.0).min(32.0));
+                let amp = crate::simd::fast_exp2(
+                    (self.energy[c][i] + ENERGY_MEAN[i] as f32 / 16.0).min(32.0),
+                );
                 for x in &mut spectrum[c][at..at + count] {
                     *x *= scale * amp;
                 }

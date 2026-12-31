@@ -1,5 +1,7 @@
 //! CELT band splitting, stereo processing, folding and collapse masks.
 
+use std::sync::OnceLock;
+
 use crate::range::RangeDecoder;
 
 use super::alloc::Allocation;
@@ -8,6 +10,41 @@ use super::pvq::{
     normalize_and_spread_with_k, pulses, PVQ_MAX_N,
 };
 use super::tables::{BAND_EDGES, LOG_WIDTH};
+
+fn sqrt_n(n: usize) -> f32 {
+    static TABLE: OnceLock<[f32; PVQ_MAX_N + 1]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = [0.0f32; PVQ_MAX_N + 1];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = (i as f32).sqrt();
+        }
+        table
+    });
+    table[n.min(PVQ_MAX_N)]
+}
+
+fn angle_gains(theta30: u32) -> (f32, f32) {
+    if theta30 & 0xffff == 0 {
+        static TABLE: OnceLock<[[f32; 2]; 16385]> = OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            let mut table = [[0.0f32; 2]; 16385];
+            for (i, slot) in table.iter_mut().enumerate() {
+                let t = ((i as u32) << 16) as f32 / 1_073_741_824.0;
+                slot[0] = (std::f32::consts::FRAC_PI_2 * t).cos();
+                slot[1] = (std::f32::consts::FRAC_PI_2 * (1.0 - t)).cos();
+            }
+            table
+        });
+        let entry = table[(theta30 >> 16) as usize];
+        (entry[0], entry[1])
+    } else {
+        let t = theta30 as f32 / 1_073_741_824.0;
+        (
+            (std::f32::consts::FRAC_PI_2 * t).cos(),
+            (std::f32::consts::FRAC_PI_2 * (1.0 - t)).cos(),
+        )
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Angle {
@@ -670,9 +707,7 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         } else if itheta == 16384 {
             fill >>= blocks;
         }
-        let t = theta30 as f32 / 1_073_741_824.0;
-        let mid = (std::f32::consts::FRAC_PI_2 * t).cos();
-        let side = (std::f32::consts::FRAC_PI_2 * (1.0 - t)).cos();
+        let (mid, side) = angle_gains(theta30);
         let _ = (im, is);
         Angle {
             itheta,
@@ -758,7 +793,7 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                 &mut z,
                 remaining,
             );
-            let sqrt2 = 2.0f32.sqrt();
+            let sqrt2 = std::f32::consts::SQRT_2;
             fold_out[0] = z[0] * sqrt2;
             fold_out[1] = z[1] * sqrt2;
             let other = [-sg * z[1], sg * z[0]];
@@ -874,7 +909,7 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                 remaining,
             );
         }
-        let norm = (n as f32).sqrt();
+        let norm = sqrt_n(n);
         for j in 0..n {
             fold_out[j] = left_out[j] * norm;
         }
@@ -892,13 +927,13 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             // The mid-only fallback is the stable limit of the two equations.
             right_out[..n].copy_from_slice(&left_out[..n]);
         } else {
-            let sqrt_el = el.sqrt();
-            let sqrt_er = er.sqrt();
+            let inv_el = 1.0f32 / el.sqrt();
+            let inv_er = 1.0f32 / er.sqrt();
             for j in 0..n {
                 let xj = left_out[j];
                 let yj = right_out[j];
-                left_out[j] = (angle.mid * xj - yj) / sqrt_el;
-                right_out[j] = (angle.mid * xj + yj) / sqrt_er;
+                left_out[j] = (angle.mid * xj - yj) * inv_el;
+                right_out[j] = (angle.mid * xj + yj) * inv_er;
             }
         }
         if angle.inv {
@@ -1305,7 +1340,7 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                 );
                 let at = ctx.position(i);
                 if i + 1 != end && at + n <= ctx.fold[c].len() {
-                    let norm = (n as f32).sqrt();
+                    let norm = sqrt_n(n);
                     for j in 0..n {
                         ctx.fold[c][at + j] = dest[j] * norm;
                     }
@@ -1361,7 +1396,7 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
             );
             let at = ctx.position(i);
             if i + 1 != end && at + n <= ctx.fold[0].len() {
-                let norm = (n as f32).sqrt();
+                let norm = sqrt_n(n);
                 for j in 0..n {
                     ctx.fold[0][at + j] = dest[j] * norm;
                 }

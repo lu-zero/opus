@@ -8,8 +8,9 @@ pub const DEEMPHASIS: f32 = 27853.0 / 32768.0;
 
 /// Number of output history samples kept between frames.
 pub const HISTORY_SIZE: usize = 2048;
-/// Extra room for the current frame (at most 20 ms) before trimming.
-const HISTORY_CAPACITY: usize = HISTORY_SIZE + 960;
+/// Extra room for the current frame (at most 20 ms) plus the shifted MDCT
+/// output tail before trimming.
+const HISTORY_CAPACITY: usize = HISTORY_SIZE + 960 + 60;
 /// Largest CELT frame at 48 kHz (20 ms).
 const MAX_FRAME_SIZE: usize = 960;
 /// Largest spectrum including QEXT extra bands.
@@ -42,6 +43,8 @@ pub struct SynthState {
     pub post_previous: PostFilter,
     pub post_current: PostFilter,
     pub deemphasis: [f32; 2],
+    /// True while output channels 0 and 1 have identical signal state.
+    pub channels_identical: bool,
 }
 
 impl Default for SynthState {
@@ -54,6 +57,7 @@ impl Default for SynthState {
             post_previous: PostFilter::default(),
             post_current: PostFilter::default(),
             deemphasis: [0.0; 2],
+            channels_identical: true,
         }
     }
 }
@@ -87,8 +91,8 @@ impl Complex {
     #[inline]
     fn mul(self, other: Self) -> Self {
         Self {
-            re: self.re * other.re - self.im * other.im,
-            im: self.re * other.im + self.im * other.re,
+            re: self.re.mul_add(other.re, -(self.im * other.im)),
+            im: self.re.mul_add(other.im, self.im * other.re),
         }
     }
 
@@ -284,23 +288,32 @@ fn fft_plans() -> &'static FftPlans {
             if 480 % n != 0 {
                 continue;
             }
-            let mut factors = Vec::new();
+            // Factors are stored in the recursive top-to-deepest order; the
+            // iterative FFT processes them in reverse.  Put radix-4 first in
+            // the processing order so its m>=4 stages can use NEON.
             let mut rem = n;
-            while rem > 1 {
-                let r = if rem % 5 == 0 {
-                    5
-                } else if rem % 3 == 0 {
-                    3
-                } else if rem % 4 == 0 {
-                    4
-                } else if rem % 2 == 0 {
-                    2
-                } else {
-                    rem
-                };
-                factors.push(r as u8);
-                rem /= r;
+            let mut processing = Vec::new();
+            while rem % 4 == 0 {
+                processing.push(4u8);
+                rem /= 4;
             }
+            if rem % 2 == 0 {
+                processing.push(2);
+                rem /= 2;
+            }
+            while rem % 3 == 0 {
+                processing.push(3);
+                rem /= 3;
+            }
+            while rem % 5 == 0 {
+                processing.push(5);
+                rem /= 5;
+            }
+            if rem > 1 {
+                processing.push(rem as u8);
+            }
+            processing.reverse();
+            let factors = processing;
             let l = factors.len();
             let mut rev_place = vec![1usize; l];
             if l > 0 {
@@ -340,6 +353,7 @@ fn fft_direct(input: &[Complex], n: usize, output: &mut [Complex], trig: &MdctTr
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn combine_block(
     block: &mut [Complex],
     m: usize,
@@ -474,8 +488,47 @@ fn fft_iter(input: &[Complex], n: usize, output: &mut [Complex], trig: &MdctTrig
     for (new_index, old_index) in plan.perm.iter().enumerate() {
         output[new_index] = input[*old_index as usize];
     }
-    let mut m = 1usize;
-    for &radix in plan.factors.iter().rev() {
+    if plan.factors.is_empty() {
+        return;
+    }
+    // First stage (m = 1): direct small DFT per contiguous block, no twiddles.
+    let first_r = *plan.factors.last().unwrap() as usize;
+    for base in (0..n).step_by(first_r) {
+        let block = &mut output[base..base + first_r];
+        match first_r {
+            2 => {
+                let a = block[0];
+                let b = block[1];
+                block[0] = a.add(b);
+                block[1] = a.sub(b);
+            }
+            3 => {
+                let d = dft3(block[0], block[1], block[2]);
+                block[..3].copy_from_slice(&d);
+            }
+            4 => {
+                let y0 = block[0];
+                let y1 = block[1];
+                let y2 = block[2];
+                let y3 = block[3];
+                let a = y0.add(y2);
+                let b = y0.sub(y2);
+                let c = y1.add(y3);
+                let d = y1.sub(y3);
+                block[0] = a.add(c);
+                block[1] = Complex::new(b.re + d.im, b.im - d.re);
+                block[2] = a.sub(c);
+                block[3] = Complex::new(b.re - d.im, b.im + d.re);
+            }
+            _ => {
+                let d = dft5(block[0], block[1], block[2], block[3], block[4]);
+                block[..5].copy_from_slice(&d);
+            }
+        }
+    }
+    let mut m = first_r;
+    let count = plan.factors.len();
+    for &radix in plan.factors[..count - 1].iter().rev() {
         let r = radix as usize;
         let block_size = m * r;
         let tw = stage_index(block_size).map(|idx| &trig.stages[idx]);
@@ -501,8 +554,8 @@ unsafe fn combine_radix2_neon(output: &mut [Complex], m: usize, tw: &StageTwiddl
         let wi = wt.1;
         let br = b.0;
         let bi = b.1;
-        let vr = vsubq_f32(vmulq_f32(br, wr), vmulq_f32(bi, wi));
-        let vi = vaddq_f32(vmulq_f32(br, wi), vmulq_f32(bi, wr));
+        let vr = vfmaq_f32(vnegq_f32(vmulq_f32(bi, wi)), br, wr);
+        let vi = vfmaq_f32(vmulq_f32(bi, wr), br, wi);
         let or = vaddq_f32(a.0, vr);
         let oi = vaddq_f32(a.1, vi);
         let sr = vsubq_f32(a.0, vr);
@@ -528,10 +581,10 @@ unsafe fn combine_radix3_neon(output: &mut [Complex], m: usize, tw: &StageTwiddl
         let y2 = vld2q_f32(out_ptr.add(2 * m + k0) as *const f32);
         let w1 = vld2q_f32(tw.tw1.as_ptr().add(k0) as *const f32);
         let w2 = vld2q_f32(tw.tw2.as_ptr().add(k0) as *const f32);
-        let t1r = vsubq_f32(vmulq_f32(y1.0, w1.0), vmulq_f32(y1.1, w1.1));
-        let t1i = vaddq_f32(vmulq_f32(y1.0, w1.1), vmulq_f32(y1.1, w1.0));
-        let t2r = vsubq_f32(vmulq_f32(y2.0, w2.0), vmulq_f32(y2.1, w2.1));
-        let t2i = vaddq_f32(vmulq_f32(y2.0, w2.1), vmulq_f32(y2.1, w2.0));
+        let t1r = vfmaq_f32(vnegq_f32(vmulq_f32(y1.1, w1.1)), y1.0, w1.0);
+        let t1i = vfmaq_f32(vmulq_f32(y1.1, w1.0), y1.0, w1.1);
+        let t2r = vfmaq_f32(vnegq_f32(vmulq_f32(y2.1, w2.1)), y2.0, w2.0);
+        let t2i = vfmaq_f32(vmulq_f32(y2.1, w2.0), y2.0, w2.1);
 
         let out0r = vaddq_f32(vaddq_f32(y0.0, t1r), t2r);
         let out0i = vaddq_f32(vaddq_f32(y0.1, t1i), t2i);
@@ -579,14 +632,14 @@ unsafe fn combine_radix5_neon(output: &mut [Complex], m: usize, tw: &StageTwiddl
         let w2 = vld2q_f32(tw.tw2.as_ptr().add(k0) as *const f32);
         let w3 = vld2q_f32(tw.tw3.as_ptr().add(k0) as *const f32);
         let w4 = vld2q_f32(tw.tw4.as_ptr().add(k0) as *const f32);
-        let x1r = vsubq_f32(vmulq_f32(y1.0, w1.0), vmulq_f32(y1.1, w1.1));
-        let x1i = vaddq_f32(vmulq_f32(y1.0, w1.1), vmulq_f32(y1.1, w1.0));
-        let x2r = vsubq_f32(vmulq_f32(y2.0, w2.0), vmulq_f32(y2.1, w2.1));
-        let x2i = vaddq_f32(vmulq_f32(y2.0, w2.1), vmulq_f32(y2.1, w2.0));
-        let x3r = vsubq_f32(vmulq_f32(y3.0, w3.0), vmulq_f32(y3.1, w3.1));
-        let x3i = vaddq_f32(vmulq_f32(y3.0, w3.1), vmulq_f32(y3.1, w3.0));
-        let x4r = vsubq_f32(vmulq_f32(y4.0, w4.0), vmulq_f32(y4.1, w4.1));
-        let x4i = vaddq_f32(vmulq_f32(y4.0, w4.1), vmulq_f32(y4.1, w4.0));
+        let x1r = vfmaq_f32(vnegq_f32(vmulq_f32(y1.1, w1.1)), y1.0, w1.0);
+        let x1i = vfmaq_f32(vmulq_f32(y1.1, w1.0), y1.0, w1.1);
+        let x2r = vfmaq_f32(vnegq_f32(vmulq_f32(y2.1, w2.1)), y2.0, w2.0);
+        let x2i = vfmaq_f32(vmulq_f32(y2.1, w2.0), y2.0, w2.1);
+        let x3r = vfmaq_f32(vnegq_f32(vmulq_f32(y3.1, w3.1)), y3.0, w3.0);
+        let x3i = vfmaq_f32(vmulq_f32(y3.1, w3.0), y3.0, w3.1);
+        let x4r = vfmaq_f32(vnegq_f32(vmulq_f32(y4.1, w4.1)), y4.0, w4.0);
+        let x4i = vfmaq_f32(vmulq_f32(y4.1, w4.0), y4.0, w4.1);
 
         let a1r = vaddq_f32(x1r, x4r);
         let a1i = vaddq_f32(x1i, x4i);
@@ -675,12 +728,12 @@ unsafe fn combine_radix4_neon(output: &mut [Complex], m: usize, tw: &StageTwiddl
         let (w2r, w2i) = (w2.0, w2.1);
         let (w3r, w3i) = (w3.0, w3.1);
 
-        let x1r = vsubq_f32(vmulq_f32(y1.0, w1r), vmulq_f32(y1.1, w1i));
-        let x1i = vaddq_f32(vmulq_f32(y1.0, w1i), vmulq_f32(y1.1, w1r));
-        let x2r = vsubq_f32(vmulq_f32(y2.0, w2r), vmulq_f32(y2.1, w2i));
-        let x2i = vaddq_f32(vmulq_f32(y2.0, w2i), vmulq_f32(y2.1, w2r));
-        let x3r = vsubq_f32(vmulq_f32(y3.0, w3r), vmulq_f32(y3.1, w3i));
-        let x3i = vaddq_f32(vmulq_f32(y3.0, w3i), vmulq_f32(y3.1, w3r));
+        let x1r = vfmaq_f32(vnegq_f32(vmulq_f32(y1.1, w1i)), y1.0, w1r);
+        let x1i = vfmaq_f32(vmulq_f32(y1.1, w1r), y1.0, w1i);
+        let x2r = vfmaq_f32(vnegq_f32(vmulq_f32(y2.1, w2i)), y2.0, w2r);
+        let x2i = vfmaq_f32(vmulq_f32(y2.1, w2r), y2.0, w2i);
+        let x3r = vfmaq_f32(vnegq_f32(vmulq_f32(y3.1, w3i)), y3.0, w3r);
+        let x3i = vfmaq_f32(vmulq_f32(y3.1, w3r), y3.0, w3i);
 
         let ar = vaddq_f32(y0.0, x2r);
         let ai = vaddq_f32(y0.1, x2i);
@@ -727,8 +780,8 @@ unsafe fn mdct_pre_neon(
         let odd_rev = vextq_f32(vrev64q_f32(pair.1), vrev64q_f32(pair.1), 2);
         let im = vnegq_f32(even);
         let p = vld2q_f32(pre.as_ptr().add(n) as *const f32);
-        let out_re = vsubq_f32(vmulq_f32(odd_rev, p.0), vmulq_f32(im, p.1));
-        let out_im = vaddq_f32(vmulq_f32(odd_rev, p.1), vmulq_f32(im, p.0));
+        let out_re = vfmaq_f32(vnegq_f32(vmulq_f32(im, p.1)), odd_rev, p.0);
+        let out_im = vfmaq_f32(vmulq_f32(im, p.0), odd_rev, p.1);
         vst2q_f32(out.add(n) as *mut f32, float32x4x2_t(out_re, out_im));
         n += 4;
     }
@@ -755,8 +808,8 @@ unsafe fn mdct_post_neon(
     let compute = |k: usize| -> (float32x4_t, float32x4_t) {
         let y = vld2q_f32(t_ptr.add(k) as *const f32);
         let p = vld2q_f32(p_ptr.add(k) as *const f32);
-        let re = vsubq_f32(vmulq_f32(y.0, p.0), vmulq_f32(y.1, p.1));
-        let im = vaddq_f32(vmulq_f32(y.0, p.1), vmulq_f32(y.1, p.0));
+        let re = vfmaq_f32(vnegq_f32(vmulq_f32(y.1, p.1)), y.0, p.0);
+        let im = vfmaq_f32(vmulq_f32(y.1, p.0), y.0, p.1);
         (re, im)
     };
     let reverse4 = |v: float32x4_t| -> float32x4_t {
@@ -932,21 +985,7 @@ pub(crate) fn comb(x: &[f32], n: usize, period: i32, gain: f32, tapset: usize) -
     gain * (g0 * p0 + g1 * (p1a + p1b) + g2 * (p2a + p2b))
 }
 
-#[inline]
-fn comb_fast(x: &[f32], n: usize, t: usize, gain: f32, g0: f32, g1: f32, g2: f32) -> f32 {
-    // Caller guarantees n >= t + 2 and x has enough samples.
-    let base = n - t;
-    gain * (g0 * x[base] + g1 * (x[base + 1] + x[base - 1]) + g2 * (x[base + 2] + x[base - 2]))
-}
-
-fn filter_segment(
-    x: &mut [f32],
-    start: usize,
-    end: usize,
-    from: PostFilter,
-    to: PostFilter,
-    w: &[f32; 120],
-) {
+fn filter_segment(x: &mut [f32], start: usize, end: usize, from: PostFilter, to: PostFilter) {
     if end <= start || (from.gain == 0.0 && to.gain == 0.0) {
         return;
     }
@@ -958,20 +997,27 @@ fn filter_segment(
     let blend_end = if same { start } else { (start + 120).min(end) };
 
     // Cross-fade from the previous post-filter to the current one.
-    for n in start..blend_end {
+    let w_sq = super::pvq::window_sq_ref();
+    let fast_start = from_t.max(to_t) + 2;
+    let mut n = start;
+    let to_scalar = if start < fast_start {
+        blend_end.min(fast_start)
+    } else {
+        start
+    };
+    while n < to_scalar {
         let local = n - start;
-        let f = w[local] * w[local];
-        let xv = x[n];
-        let add = if n >= from_t.max(to_t) + 2 {
-            let a = comb_fast(x, n, from_t, from.gain, fg0, fg1, fg2);
-            let b = comb_fast(x, n, to_t, to.gain, tg0, tg1, tg2);
-            (1.0 - f) * a + f * b
-        } else {
-            let a = comb(x, n, from.period, from.gain, from.tapset);
-            let b = comb(x, n, to.period, to.gain, to.tapset);
-            (1.0 - f) * a + f * b
-        };
-        x[n] = xv + add;
+        let f = w_sq[local];
+        let a = comb(x, n, from.period, from.gain, from.tapset);
+        let b = comb(x, n, to.period, to.gain, to.tapset);
+        x[n] += (1.0 - f) * a + f * b;
+        n += 1;
+    }
+    if n < blend_end {
+        crate::simd::postfilter_crossfade_add(
+            x, n, blend_end, start, from_t, from.gain, fg0, fg1, fg2, to_t, to.gain, tg0, tg1, tg2,
+            w_sq,
+        );
     }
 
     // Constant post-filter for the rest of the segment.
@@ -988,15 +1034,8 @@ fn filter_segment(
             n += 1;
         }
     }
-    let gain = to.gain;
-    while n < end {
-        let base = n - to_t;
-        let add = gain
-            * (tg0 * x[base]
-                + tg1 * (x[base + 1] + x[base - 1])
-                + tg2 * (x[base + 2] + x[base - 2]));
-        x[n] += add;
-        n += 1;
+    if n < end {
+        crate::simd::postfilter_comb_add(x, n, end, to_t, to.gain, tg0, tg1, tg2);
     }
 }
 
@@ -1052,13 +1091,13 @@ pub fn synthesize(
     let frame_samples = 120 * m;
     let w = super::pvq::window_ref();
     let d = (48000 / output_rate) as usize;
-    let mut r_uninit = [std::mem::MaybeUninit::<f32>::uninit(); MAX_FRAME_SIZE];
-    let r_ptr = r_uninit.as_mut_ptr() as *mut f32;
-    // SAFETY: `inverse_mdct_into` writes `r[..h]` before any read; `h <=
-    // MAX_FRAME_SIZE`.
-    let r = unsafe { std::slice::from_raw_parts_mut(r_ptr, MAX_FRAME_SIZE) };
+    if stream_channels == 2 && output_channels == 2 {
+        state.channels_identical = false;
+    }
+    let duplicate_mono = stream_channels == 1 && output_channels == 2 && state.channels_identical;
+    let decode_channels = if duplicate_mono { 1 } else { output_channels };
 
-    for c in 0..output_channels {
+    for c in 0..decode_channels {
         let source_channel = if stream_channels == 1 || output_channels == 1 {
             0
         } else {
@@ -1091,40 +1130,29 @@ pub fn synthesize(
 
         if !transient {
             let h = block_len;
+            let base = hist_len;
+            let hist = &mut state.history[c];
+            let out_base = base + 60;
             if cutoff >= h && h <= spec.len() {
-                inverse_mdct_into(&spec[..h], &mut r[..h]);
+                inverse_mdct_into(&spec[..h], &mut hist[out_base..out_base + h]);
             } else {
                 let mut coeff = [0.0f32; MAX_FRAME_SIZE];
                 let cutoff = cutoff.min(h).min(spec.len());
                 coeff[..cutoff].copy_from_slice(&spec[..cutoff]);
-                inverse_mdct_into(&coeff[..h], &mut r[..h]);
+                inverse_mdct_into(&coeff[..h], &mut hist[out_base..out_base + h]);
             }
-            let base = hist_len;
-            let hist = &mut state.history[c];
-            for i in 0..60 {
-                let tail = state.tails[c][i];
-                let rv = r[59 - i];
-                hist[base + i] = tail * w[119 - i] - rv * w[i];
-                hist[base + 119 - i] = tail * w[i] + rv * w[119 - i];
-            }
-            if h > 120 {
-                hist[base + 120..base + h].copy_from_slice(&r[60..h - 60]);
-            }
-            state.tails[c].copy_from_slice(&r[h - 60..h]);
+            let new_tail: [f32; 60] = hist[out_base + h - 60..out_base + h].try_into().unwrap();
+            crate::simd::overlap_add(hist, base, &state.tails[c], w, 60);
+            state.tails[c] = new_tail;
         } else {
             let mut coeff = [0.0f32; 120];
             for block in 0..blocks_count {
                 block_spectrum_transient(spec, m, block, extra_bands, cutoff, &mut coeff);
-                inverse_mdct_into(&coeff, &mut r[..120]);
                 let base = hist_len + block * 120;
                 let hist = &mut state.history[c];
-                for i in 0..60 {
-                    let tail = state.tails[c][i];
-                    let rv = r[59 - i];
-                    hist[base + i] = tail * w[119 - i] - rv * w[i];
-                    hist[base + 119 - i] = tail * w[i] + rv * w[119 - i];
-                }
-                state.tails[c].copy_from_slice(&r[60..120]);
+                inverse_mdct_into(&coeff, &mut hist[base + 60..base + 180]);
+                crate::simd::overlap_add(hist, base, &state.tails[c], w, 60);
+                state.tails[c].copy_from_slice(&hist[base + 120..base + 180]);
             }
         }
 
@@ -1137,7 +1165,6 @@ pub fn synthesize(
                 hist_len + 120,
                 state.post_previous,
                 state.post_current,
-                w,
             );
         } else {
             filter_segment(
@@ -1146,23 +1173,28 @@ pub fn synthesize(
                 hist_len + 120,
                 state.post_previous,
                 state.post_current,
-                w,
             );
-            filter_segment(
-                hist,
-                hist_len + 120,
-                hist_end,
-                state.post_current,
-                new_post,
-                w,
-            );
+            filter_segment(hist, hist_len + 120, hist_end, state.post_current, new_post);
         }
     }
 
     // De-emphasis and output.  Processing all output channels in the same
     // sample loop exposes independent IIR chains to the scheduler.
     if d == 1 {
-        if output_channels == 2 {
+        if output_channels == 2 && duplicate_mono {
+            let mut m0 = state.deemphasis[0];
+            let h0 = &state.history[0];
+            let len0 = state.history_len[0];
+            for n in 0..frame_samples {
+                let v0 = h0[len0 + n] + m0;
+                m0 = DEEMPHASIS * v0;
+                let sample = v0 / 32768.0;
+                out[2 * n] += sample;
+                out[2 * n + 1] += sample;
+            }
+            state.deemphasis[0] = m0;
+            state.deemphasis[1] = m0;
+        } else if output_channels == 2 {
             let mut m0 = state.deemphasis[0];
             let mut m1 = state.deemphasis[1];
             let h0 = &state.history[0];
@@ -1191,7 +1223,7 @@ pub fn synthesize(
             state.deemphasis[0] = m0;
         }
     } else {
-        for c in 0..output_channels {
+        for c in 0..decode_channels {
             let mut memory = state.deemphasis[c];
             let hist = &state.history[c];
             let len = state.history_len[c];
@@ -1199,15 +1231,22 @@ pub fn synthesize(
                 let v = hist[len + n] + memory;
                 memory = DEEMPHASIS * v;
                 if n % d == 0 {
-                    out[(n / d) * output_channels + c] += v / 32768.0;
+                    let sample = v / 32768.0;
+                    out[(n / d) * output_channels + c] += sample;
+                    if duplicate_mono {
+                        out[(n / d) * output_channels + 1] += sample;
+                    }
                 }
             }
             state.deemphasis[c] = memory;
         }
+        if duplicate_mono {
+            state.deemphasis[1] = state.deemphasis[0];
+        }
     }
 
     // Trim histories to the last HISTORY_SIZE samples.
-    for c in 0..output_channels {
+    for c in 0..decode_channels {
         let hist_end = state.history_len[c] + frame_samples;
         if hist_end > HISTORY_SIZE {
             state.history[c].copy_within(hist_end - HISTORY_SIZE..hist_end, 0);
@@ -1215,6 +1254,14 @@ pub fn synthesize(
         } else {
             state.history_len[c] = hist_end;
         }
+    }
+    if duplicate_mono {
+        let len = state.history_len[0];
+        let (h0, h1) = state.history.split_at_mut(1);
+        h1[0][..len].copy_from_slice(&h0[0][..len]);
+        state.history_len[1] = len;
+        state.tails[1] = state.tails[0];
+        state.deemphasis[1] = state.deemphasis[0];
     }
 
     if lm == 0 {

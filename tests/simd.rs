@@ -127,3 +127,252 @@ fn fir8_dot_matches_scalar_bit_for_bit() {
     }
     assert_eq!(cases, 256);
 }
+
+#[test]
+fn postfilter_comb_add_matches_scalar_bit_for_bit() {
+    let mut state = 0x31415926u32;
+    for &len in &[32usize, 33, 40, 47, 64, 96, 127, 256, 305] {
+        for &period in &[15usize, 16, 17, 31, 64] {
+            if len < period + 8 {
+                continue;
+            }
+            let base: Vec<f32> = (0..len)
+                .map(|_| ((xorshift(&mut state) as f32) / 4294967296.0) * 2.0 - 1.0)
+                .collect();
+            for &(gain, g0, g1, g2) in &[
+                (0.46875f32, 0.3066406250f32, 0.21704062f32, 0.12963867f32),
+                (0.09375, 0.4638671875, 0.2680664062, 0.0),
+                (0.28125, 0.7998046875, 0.1000976562, 0.0),
+                (0.0, 0.3, 0.2, 0.1),
+            ] {
+                let start = period + 2 + (len % 5);
+                let end = len - (len % 3);
+                if end <= start {
+                    continue;
+                }
+                let mut scalar = base.clone();
+                let mut dispatched = base.clone();
+                simd::postfilter_comb_add_scalar(&mut scalar, start, end, period, gain, g0, g1, g2);
+                simd::postfilter_comb_add(&mut dispatched, start, end, period, gain, g0, g1, g2);
+                for i in 0..len {
+                    assert_eq!(
+                        scalar[i].to_bits(),
+                        dispatched[i].to_bits(),
+                        "len={len} period={period} i={i}"
+                    );
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let mut neon = base.clone();
+                    unsafe {
+                        simd::postfilter_comb_add_neon(
+                            &mut neon, start, end, period, gain, g0, g1, g2,
+                        );
+                    }
+                    for i in 0..len {
+                        assert_eq!(scalar[i].to_bits(), neon[i].to_bits());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn postfilter_crossfade_matches_scalar_bit_for_bit() {
+    use std::sync::OnceLock;
+    static W: OnceLock<[f32; 120]> = OnceLock::new();
+    let w = W.get_or_init(|| {
+        let mut w = [0.0f32; 120];
+        for n in 0..120 {
+            let x = std::f32::consts::PI * (n as f32 + 0.5) / 240.0;
+            w[n] = (std::f32::consts::FRAC_PI_2 * x.sin() * x.sin()).sin();
+        }
+        w
+    });
+    let mut w_sq = [0.0f32; 120];
+    for i in 0..120 {
+        w_sq[i] = w[i] * w[i];
+    }
+    let mut state = 0x27182818u32;
+    for &len in &[40usize, 64, 65, 96, 127, 200, 305] {
+        for &(fp, tp) in &[(15usize, 15usize), (15, 31), (31, 16), (64, 64)] {
+            let base: Vec<f32> = (0..len)
+                .map(|_| ((xorshift(&mut state) as f32) / 4294967296.0) * 2.0 - 1.0)
+                .collect();
+            let start = fp.max(tp) + 2;
+            for &end in &[start + 1, start + 3, start + 4, start + 7, len] {
+                if end > len || end <= start {
+                    continue;
+                }
+                for &local_base in &[0usize, 5] {
+                    if local_base + (end - local_base) > 120 && end > local_base + 120 {
+                        continue;
+                    }
+                    let mut scalar = base.clone();
+                    let mut dispatched = base.clone();
+                    simd::postfilter_crossfade_add_scalar(
+                        &mut scalar,
+                        start,
+                        end,
+                        local_base,
+                        fp,
+                        0.46875,
+                        0.3066406250,
+                        0.21704062,
+                        0.12963867,
+                        tp,
+                        0.28125,
+                        0.7998046875,
+                        0.1000976562,
+                        0.0,
+                        &w_sq,
+                    );
+                    simd::postfilter_crossfade_add(
+                        &mut dispatched,
+                        start,
+                        end,
+                        local_base,
+                        fp,
+                        0.46875,
+                        0.3066406250,
+                        0.21704062,
+                        0.12963867,
+                        tp,
+                        0.28125,
+                        0.7998046875,
+                        0.1000976562,
+                        0.0,
+                        &w_sq,
+                    );
+                    for i in 0..len {
+                        assert_eq!(scalar[i].to_bits(), dispatched[i].to_bits());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fir8_dot_i16_matches_scalar_bit_for_bit() {
+    let mut state = 0x13579bdfu32;
+    let fixed_h = [-32768i16, 32767, -1, 1, 0, 12345, -23456, 30000];
+    let fixed_c = [30567i16, -3956, 12345, -1, 0, 1, 7, -32768];
+    assert_eq!(
+        simd::fir8_dot_i16_scalar(&fixed_h, &fixed_c),
+        simd::fir8_dot_i16(&fixed_h, &fixed_c)
+    );
+    for _ in 0..256 {
+        let mut h = [0i16; 8];
+        let mut c = [0i16; 8];
+        for k in 0..8 {
+            h[k] = (xorshift(&mut state) >> 16) as i16;
+            c[k] = ((xorshift(&mut state) % 60000) as i32 - 30000) as i16;
+        }
+        assert_eq!(
+            simd::fir8_dot_i16_scalar(&h, &c),
+            simd::fir8_dot_i16(&h, &c)
+        );
+        #[cfg(target_arch = "aarch64")]
+        {
+            let got = unsafe { simd::fir8_dot_i16_neon(h.as_ptr(), c.as_ptr()) };
+            assert_eq!(simd::fir8_dot_i16_scalar(&h, &c), got);
+        }
+    }
+}
+
+#[test]
+fn overlap_add_matches_scalar_bit_for_bit() {
+    use std::sync::OnceLock;
+    static W: OnceLock<[f32; 120]> = OnceLock::new();
+    let w = *W.get_or_init(|| {
+        let mut w = [0.0f32; 120];
+        for n in 0..120 {
+            let x = std::f32::consts::PI * (n as f32 + 0.5) / 240.0;
+            w[n] = (std::f32::consts::FRAC_PI_2 * x.sin() * x.sin()).sin();
+        }
+        w
+    });
+    let mut state = 0xabcdef01u32;
+    for &count in &[0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 59, 60] {
+        for &base in &[0usize, 5, 17, 64] {
+            let len = base + 120;
+            let base_hist: Vec<f32> = (0..len)
+                .map(|_| ((xorshift(&mut state) as f32) / 4294967296.0) * 2000.0 - 1000.0)
+                .collect();
+            let tails: Vec<f32> = (0..count.max(1))
+                .map(|_| ((xorshift(&mut state) as f32) / 4294967296.0) * 2000.0 - 1000.0)
+                .collect();
+            let tails = &tails[..count];
+            let mut scalar = base_hist.clone();
+            let mut dispatched = base_hist.clone();
+            av_opus::simd::overlap_add_scalar(&mut scalar, base, tails, &w, count);
+            av_opus::simd::overlap_add(&mut dispatched, base, tails, &w, count);
+            for i in 0..len {
+                assert_eq!(
+                    scalar[i].to_bits(),
+                    dispatched[i].to_bits(),
+                    "count={count} base={base} i={i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn silk_upsample_fir_matches_scalar_bit_for_bit() {
+    let mut state = 0x2468ace0u32;
+    let mut coefficients = [[0i16; 8]; 12];
+    for f in 0..12 {
+        for k in 0..4 {
+            coefficients[f][k] = av_opus::silk::tables::RESAMPLER_FRACTION[f][k] as i16;
+            coefficients[f][4 + k] =
+                av_opus::silk::tables::RESAMPLER_FRACTION[11 - f][3 - k] as i16;
+        }
+    }
+    for &(fs, fo) in &[(8usize, 48usize), (12, 48), (16, 48), (8, 24), (16, 24)] {
+        let mut frac_table = [0u8; 97];
+        for rem in 0..fo {
+            frac_table[rem] = (12 * rem / fo) as u8;
+        }
+        for &input_len in &[1usize, 2, 3, 5, 17, 40, 160] {
+            let base = 8usize;
+            let mut h = vec![0i16; base + 2 * input_len];
+            for value in h.iter_mut().skip(base) {
+                *value = (xorshift(&mut state) >> 16) as i16;
+            }
+            let n_out = input_len * fo / fs;
+            let mut scalar = Vec::new();
+            let mut dispatched = Vec::new();
+            av_opus::simd::silk_upsample_fir_scalar(
+                &h,
+                base,
+                &coefficients,
+                &frac_table,
+                fo,
+                fs,
+                n_out,
+                &mut scalar,
+            );
+            av_opus::simd::silk_upsample_fir(
+                &h,
+                base,
+                &coefficients,
+                &frac_table,
+                fo,
+                fs,
+                n_out,
+                &mut dispatched,
+            );
+            assert_eq!(scalar.len(), n_out);
+            assert_eq!(dispatched.len(), n_out);
+            for i in 0..n_out {
+                assert_eq!(
+                    scalar[i], dispatched[i],
+                    "fs={fs} fo={fo} len={input_len} out={i}"
+                );
+            }
+        }
+    }
+}

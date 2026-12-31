@@ -158,6 +158,7 @@ pub struct OpusDecoder {
     celt_stream_channels: usize,
 
     qext_enabled: bool,
+    silk_scratch: Vec<i16>,
 }
 
 /// Whether switching to `mode` after `prev` needs a concealment cross-fade.
@@ -218,6 +219,7 @@ impl OpusDecoder {
             celt_end_band: 21,
             celt_stream_channels: channels,
             qext_enabled: true,
+            silk_scratch: Vec::new(),
         })
     }
 
@@ -512,8 +514,10 @@ impl OpusDecoder {
         self.last_stream_channels = params.stream_channels;
         self.last_frame_size_48k = params.frame_size_48k;
 
-        // Extension parsing (QEXT payloads).
-        let qext_payloads: Vec<Option<Vec<u8>>> = if self.qext_enabled && !self.ignore_extensions {
+        // Extension parsing (QEXT payloads).  Extensions are ignored by
+        // default, so avoid allocating per-frame data in that case.
+        let extensions_enabled = self.qext_enabled && !self.ignore_extensions;
+        let qext_payloads: Vec<Option<Vec<u8>>> = if extensions_enabled {
             let pad = info.padding(packet);
             if pad.is_empty() {
                 vec![None; info.frame_count]
@@ -532,12 +536,16 @@ impl OpusDecoder {
                 v
             }
         } else {
-            vec![None; info.frame_count]
+            Vec::new()
         };
 
-        let frames = info.frames(packet);
+        let no_qext: Option<Vec<u8>> = None;
         let mut final_range = 0u32;
-        for (idx, frame) in frames.iter().enumerate() {
+        let mut frame_offset = info.payload_offset;
+        for idx in 0..info.frame_count {
+            let frame_len = info.frame_sizes[idx];
+            let frame = &packet[frame_offset..frame_offset + frame_len];
+            frame_offset += frame_len;
             let off = idx * n_out_frame * self.channels;
             let frame_out = &mut out[off..(off + n_out_frame * self.channels)];
             if frame.len() <= 1 {
@@ -555,18 +563,21 @@ impl OpusDecoder {
                 )?;
                 final_range = 0;
             } else {
+                let qext = if extensions_enabled {
+                    &qext_payloads[idx]
+                } else {
+                    &no_qext
+                };
                 final_range = self.decode_frame(
                     frame,
                     &params,
-                    &qext_payloads[idx],
+                    qext,
                     old_config,
                     old_stream_channels,
                     old_end_band,
                     frame_out,
                 )?;
             }
-            // For the following frames of the same packet, the previous mode is
-            // updated by decode_frame / conceal.
         }
         self.last_range = final_range;
         Ok(total)
@@ -856,7 +867,9 @@ impl OpusDecoder {
             if old_prev == Some(Mode::CeltOnly) {
                 self.silk.reset();
             }
-            let mut silk_out = vec![0i16; n_out_frame * channels];
+            let mut silk_out = std::mem::take(&mut self.silk_scratch);
+            silk_out.clear();
+            silk_out.resize(n_out_frame * channels, 0);
             self.silk.decode_fec(
                 &mut rd,
                 r,
@@ -869,6 +882,7 @@ impl OpusDecoder {
             for i in 0..n_out_frame * channels {
                 out[i] = silk_out[i] as f32 / 32768.0;
             }
+            self.silk_scratch = silk_out;
         }
 
         let main_range;
@@ -1003,7 +1017,9 @@ impl OpusDecoder {
             if old_prev == Some(Mode::CeltOnly) {
                 self.silk.reset();
             }
-            let mut silk_out = vec![0i16; n_out_frame * channels];
+            let mut silk_out = std::mem::take(&mut self.silk_scratch);
+            silk_out.clear();
+            silk_out.resize(n_out_frame * channels, 0);
             self.silk.decode(
                 &mut rd,
                 r,
@@ -1016,6 +1032,7 @@ impl OpusDecoder {
             for i in 0..n_out_frame * channels {
                 out[i] = silk_out[i] as f32 / 32768.0;
             }
+            self.silk_scratch = silk_out;
         }
 
         // Step 4: redundancy discovery (SILK and hybrid only).

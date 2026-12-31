@@ -28,13 +28,13 @@ conformance suite.
 
 **Location:** `src/opus_layer.rs`
 - state: `OpusDecoder` fields (`src/opus_layer.rs:129-160`)
-- transition decision: `needs_transition()` (`src/opus_layer.rs:164`), added in
+- transition decision: `needs_transition()` (`src/opus_layer.rs:165`), added in
   this pass
-- gain application: `apply_output_gain()` (`src/opus_layer.rs:177`), added in
+- gain application: `apply_output_gain()` (`src/opus_layer.rs:178`), added in
   this pass
-- decode paths: `decode_native_parsed()` (`:488`), `conceal_loss_generic()`
-  (`:587`), `conceal_into()` (`:662`), `decode_fec_native_parsed()` (`:731`),
-  `decode_frame_fec()` (`:818`), `decode_frame()` (`:954`)
+- decode paths: `decode_native_parsed()` (`:490`), `conceal_loss_generic()`
+  (`:598`), `conceal_into()` (`:673`), `decode_fec_native_parsed()` (`:742`),
+  `decode_frame_fec()` (`:829`), `decode_frame()` (`:968`)
 
 **States and transitions**
 - Per-packet state: `mode` (last packet mode), `last_config`,
@@ -66,8 +66,8 @@ library).
 **Status:** done.
 
 **Risk:** low. All callers of `conceal_into()` already update `redundancy`
-(`decode_frame` at `:1241`, `decode_frame_fec` at `:904`,
-`conceal_loss_generic` at `:636`).
+(`decode_frame` at `:1258`, `decode_frame_fec` at `:918`,
+`conceal_loss_generic` at `:647`).
 
 **Justification (UX/DX/AX):** the predicate is now defined once, the hidden
 mutation is gone, and the state update is visible where it happens - easier to
@@ -111,7 +111,7 @@ the libopus reference stream in `tests/conformance.rs::loss_fec_gain_stream`.
 
 ### 3. CELT phase-inversion setting
 
-**Location:** `src/celt/mod.rs` field at `:40`, `reset()` at `:84`,
+**Location:** `src/celt/mod.rs` field at `:40`, `reset()` at `:85`,
 `set_phase_inversion_disabled()` at `:104`, use at `:250`.
 
 **States and transitions**

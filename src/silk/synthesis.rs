@@ -6,30 +6,6 @@ use super::params::FrameParams;
 use super::state::{ChannelState, SignalType};
 use super::tables::EXCITATION_OFFSET;
 
-#[inline]
-fn lpc_sum(z: &[i32], at: usize, a: &[i32; MAX_LSF], d: usize, seed: i32) -> i32 {
-    let prev = &z[at - d..at];
-    let mut sum = seed;
-    match d {
-        10 => {
-            for k in 0..10 {
-                sum = sum.wrapping_add(mul16(prev[9 - k], a[k]));
-            }
-        }
-        16 => {
-            for k in 0..16 {
-                sum = sum.wrapping_add(mul16(prev[15 - k], a[k]));
-            }
-        }
-        _ => {
-            for k in 0..d {
-                sum = sum.wrapping_add(mul16(prev[d - 1 - k], a[k]));
-            }
-        }
-    }
-    sum
-}
-
 pub struct SynthesisResult {
     pub samples: Vec<i32>,
     pub a1: [i32; MAX_LSF],
@@ -65,7 +41,6 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
 
     // Excitation, Q14.  The store is deliberately only overwritten for the
     // samples in this frame; PLC uses the older tail as well.
-    let mut excitation = vec![0i32; n];
     let mut seed = p.seed;
     let offset = EXCITATION_OFFSET[p.signal_type.index()][p.offset_type];
     for i in 0..n {
@@ -79,7 +54,6 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
             e = e.wrapping_neg();
         }
         seed = seed.wrapping_add(q);
-        excitation[i] = e;
         channel.excitation[i] = e;
     }
 
@@ -87,8 +61,7 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
         channel.history = vec![0; (channel.rate as usize * 20) / 1000];
     }
     let m = channel.history.len();
-    let mut y = vec![0i32; m + n];
-    y[..m].copy_from_slice(&channel.history);
+    channel.history.resize(m + n, 0);
     let mut z = vec![0i32; m + n];
     z[m - 16..m].copy_from_slice(&channel.filter_memory);
     let mut r = vec![0i32; m + n];
@@ -141,7 +114,7 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
                     v = mul16(v, scale) << 2;
                 }
                 for i in start - h..start {
-                    let prev = &y[i - d..i];
+                    let prev = &channel.history[i - d..i];
                     let mut sum = 0i32;
                     match d {
                         10 => {
@@ -160,7 +133,7 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
                             }
                         }
                     }
-                    let x = (y[i] << 12).wrapping_sub(sum);
+                    let x = (channel.history[i] << 12).wrapping_sub(sum);
                     r[i] = mul16(v, lim16(rnd(x, 12)));
                 }
             } else if adj != 65536 {
@@ -170,21 +143,34 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
             }
         }
 
-        for i in start..end {
-            let mut x = excitation[i - m];
-            if voiced {
-                let mut lt = 2i32;
-                for j in 0..5 {
-                    let at = (i as isize - lag as isize + 2 - j as isize) as usize;
-                    lt = lt.wrapping_add(mul16(r[at], b[j]));
+        macro_rules! filter_loop {
+            ($d:expr, $seed:expr) => {{
+                for i in start..end {
+                    let mut x = channel.excitation[i - m];
+                    if voiced {
+                        let mut lt = 2i32;
+                        for j in 0..5 {
+                            let at = (i as isize - lag as isize + 2 - j as isize) as usize;
+                            lt = lt.wrapping_add(mul16(r[at], b[j]));
+                        }
+                        x = x.wrapping_add(lt.wrapping_shl(1));
+                        r[i] = x.wrapping_shl(1);
+                    }
+                    let prev = &z[i - $d..i];
+                    let mut filter_sum: i32 = $seed;
+                    for k in 0..$d {
+                        filter_sum = filter_sum.wrapping_add(mul16(prev[$d - 1 - k], a[k]));
+                    }
+                    filter_sum = filter_sum.clamp(-(1 << 27), (1 << 27) - 1);
+                    z[i] = lim32(x as i64 + (filter_sum as i64) * 16);
+                    channel.history[i] = lim16(rnd(mul16(z[i], k_gain >> 6), 8));
                 }
-                x = x.wrapping_add(lt.wrapping_shl(1));
-                r[i] = x.wrapping_shl(1);
-            }
-            let mut filter_sum = lpc_sum(&z, i, &a, d, (d / 2) as i32);
-            filter_sum = filter_sum.clamp(-(1 << 27), (1 << 27) - 1);
-            z[i] = lim32(x as i64 + (filter_sum as i64) * 16);
-            y[i] = lim16(rnd(mul16(z[i], k_gain >> 6), 8));
+            }};
+        }
+        if d == 10 {
+            filter_loop!(10, 5);
+        } else {
+            filter_loop!(16, 8);
         }
         if voiced {
             last_lag = lag;
@@ -197,9 +183,9 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
 
     let total = m + n;
     channel.filter_memory.copy_from_slice(&z[total - 16..total]);
-    channel.history.clear();
-    channel.history.extend_from_slice(&y[total - m..total]);
-    let samples = y[m..total].to_vec();
+    let samples = channel.history[m..total].to_vec();
+    channel.history.copy_within(total - m..total, 0);
+    channel.history.truncate(m);
     SynthesisResult {
         samples,
         a1,

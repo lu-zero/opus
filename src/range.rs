@@ -22,6 +22,28 @@ pub struct RangeDecoder<'a> {
     error: bool,
 }
 
+const fn build_div_magic() -> [u64; 257] {
+    let mut table = [0u64; 257];
+    let mut ft = 2usize;
+    while ft <= 256 {
+        table[ft] = ((1u64 << 32) + ft as u64 - 1) / ft as u64;
+        ft += 1;
+    }
+    table
+}
+
+const DIV_MAGIC: [u64; 257] = build_div_magic();
+
+#[inline]
+fn div_small(x: u32, ft: u32) -> u32 {
+    let q = ((x as u64 * DIV_MAGIC[ft as usize]) >> 32) as u32;
+    if q as u64 * ft as u64 > x as u64 {
+        q - 1
+    } else {
+        q
+    }
+}
+
 impl<'a> RangeDecoder<'a> {
     /// Create a new range decoder on the bytes of one Opus frame.
     pub fn new(data: &'a [u8]) -> Self {
@@ -275,7 +297,7 @@ impl<'a> RangeDecoder<'a> {
         }
         let fh = ft - icdf[k] as u32;
         let fl = if k == 0 { 0 } else { ft - icdf[k - 1] as u32 };
-        let scale2 = self.rng / ft;
+        let scale2 = scale;
         self.val = self.val.wrapping_sub(scale2.wrapping_mul(ft - fh));
         if fl > 0 {
             self.rng = scale2.wrapping_mul(fh - fl);
@@ -309,18 +331,7 @@ impl<'a> RangeDecoder<'a> {
         let m = ft - 1;
         let b = ilog(m);
         if b <= 8 {
-            let scale = self.rng / ft;
-            let fs = ft - (self.val / scale + 1).min(ft);
-            let fl = fs;
-            let fh = fs + 1;
-            self.val = self.val.wrapping_sub(scale.wrapping_mul(ft - fh));
-            if fl > 0 {
-                self.rng = scale;
-            } else {
-                self.rng = self.rng.wrapping_sub(scale.wrapping_mul(ft - 1));
-            }
-            self.normalize();
-            fs
+            self.decode_uniform_small(ft)
         } else {
             let r = b - 8;
             let high_ft = (m >> r) + 1;
@@ -337,8 +348,9 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// Helper for uniform decode with total <= 256 (every symbol frequency 1).
+    #[inline]
     fn decode_uniform_small(&mut self, ft: u32) -> u32 {
-        let scale = self.rng / ft;
+        let scale = div_small(self.rng, ft);
         let fs = ft - (self.val / scale + 1).min(ft);
         let fl = fs;
         let fh = fs + 1;
@@ -436,7 +448,7 @@ impl<'a> RangeDecoder<'a> {
         if fh > ft {
             fh = ft;
         }
-        let scale2 = self.rng / ft;
+        let scale2 = scale;
         self.val = self.val.wrapping_sub(scale2.wrapping_mul(ft - fh));
         if fl > 0 {
             self.rng = scale2.wrapping_mul(fh - fl);

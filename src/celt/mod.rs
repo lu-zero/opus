@@ -755,8 +755,9 @@ impl CeltDecoder {
             let n = (tables::BAND_EDGES[i + 1] - tables::BAND_EDGES[i]) * m;
             let at = tables::BAND_EDGES[i] * m;
             for c in 0..channels {
-                let amp = 2.0f32
-                    .powf((self.energy[c][i] + tables::ENERGY_MEAN[i] as f32 / 16.0).min(32.0));
+                let amp = crate::simd::fast_exp2(
+                    (self.energy[c][i] + tables::ENERGY_MEAN[i] as f32 / 16.0).min(32.0),
+                );
                 for x in &mut spectrum[c][at..at + n] {
                     *x *= amp;
                 }
@@ -766,7 +767,7 @@ impl CeltDecoder {
             let n = 10 * m;
             let at = (100 + 10 * k) * m;
             for c in 0..channels {
-                let amp = 2.0f32.powf(
+                let amp = crate::simd::fast_exp2(
                     (self.energy_extra[c][k] + tables::ENERGY_MEAN[k] as f32 / 16.0).min(32.0),
                 );
                 for x in &mut spectrum[c][at..at + n] {
