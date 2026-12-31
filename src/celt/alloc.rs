@@ -108,33 +108,26 @@ pub fn allocate(
             raw
         }
     };
-    let usage = |amounts: &[i32; 21]| -> i32 {
-        let mut sum = 0i32;
-        let mut at_threshold = false;
-        for i in (start..end).rev() {
-            if !at_threshold {
-                if amounts[i] >= thresh[i] {
-                    at_threshold = true;
-                    sum += amounts[i].min(caps[i]);
-                } else if amounts[i] >= 8 * c {
-                    sum += 8 * c;
-                }
-            } else {
-                sum += amounts[i].min(caps[i]);
-            }
-        }
-        sum
-    };
-
     let mut lo = 1i32;
     let mut hi = 10i32;
     while lo <= hi {
         let mid = ((lo + hi) >> 1) as usize;
-        let mut amounts = [0i32; 21];
-        for i in start..end {
-            amounts[i] = base(mid, i) + boosts[i];
+        let mut sum = 0i32;
+        let mut at_threshold = false;
+        for i in (start..end).rev() {
+            let amount = base(mid, i) + boosts[i];
+            if !at_threshold {
+                if amount >= thresh[i] {
+                    at_threshold = true;
+                    sum += amount.min(caps[i]);
+                } else if amount >= 8 * c {
+                    sum += 8 * c;
+                }
+            } else {
+                sum += amount.min(caps[i]);
+            }
         }
-        if usage(&amounts) > big_t {
+        if sum > big_t {
             hi = mid as i32 - 1;
         } else {
             lo = mid as i32 + 1;
@@ -172,11 +165,22 @@ pub fn allocate(
     let mut g = 64i32;
     for _ in 0..6 {
         let mid = (f + g) >> 1;
-        let mut amounts = [0i32; 21];
-        for i in start..end {
-            amounts[i] = a1[i] + ((mid * delta[i]) >> 6);
+        let mut sum = 0i32;
+        let mut at_threshold = false;
+        for i in (start..end).rev() {
+            let amount = a1[i] + ((mid * delta[i]) >> 6);
+            if !at_threshold {
+                if amount >= thresh[i] {
+                    at_threshold = true;
+                    sum += amount.min(caps[i]);
+                } else if amount >= 8 * c {
+                    sum += 8 * c;
+                }
+            } else {
+                sum += amount.min(caps[i]);
+            }
         }
-        if usage(&amounts) > big_t {
+        if sum > big_t {
             g = mid;
         } else {
             f = mid;

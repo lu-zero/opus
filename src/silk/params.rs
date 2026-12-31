@@ -29,7 +29,7 @@ pub struct FrameParams {
     pub ltp_filters: [[i32; 5]; 4],
     pub ltp_scale: i32,
     pub seed: i32,
-    pub q: Vec<i32>,
+    pub q: [i32; 320],
     pub n: usize,
     pub subframes: usize,
     pub wide: bool,
@@ -156,7 +156,8 @@ impl FrameParams {
             }
         }
         let seed = rd.decode_symbol_256(&UNIFORM_4_PDF) as i32;
-        let q = read_excitation(rd, t, n, signal_type);
+        let mut q = [0i32; 320];
+        read_excitation(rd, t, n, signal_type, &mut q);
 
         // "Last coded" includes redundant frames, but all other parameter
         // state changes are restricted to frames which are synthesised.
@@ -249,8 +250,14 @@ fn read_contour(rd: &mut RangeDecoder, fs_khz: u32, subframes: usize) -> &'stati
     }
 }
 
-fn read_excitation(rd: &mut RangeDecoder, t: u32, n: usize, signal_type: SignalType) -> Vec<i32> {
-    read_excitation_indexed(rd, t, n, signal_type)
+fn read_excitation(
+    rd: &mut RangeDecoder,
+    t: u32,
+    n: usize,
+    signal_type: SignalType,
+    out: &mut [i32; 320],
+) {
+    read_excitation_indexed(rd, t, n, signal_type, out)
 }
 
 /// Read excitation with explicit block indices.  Kept separate to make the
@@ -260,13 +267,13 @@ fn read_excitation_indexed(
     t: u32,
     n: usize,
     signal_type: SignalType,
-) -> Vec<i32> {
+    out: &mut [i32; 320],
+) {
     let blocks = (n + 15) / 16;
-    let total = blocks * 16;
     let rate_level =
         rd.decode_symbol_256(&RATE_LEVEL_PDF[if signal_type.voiced() { 1 } else { 0 }]) as usize;
-    let mut counts = vec![0usize; blocks];
-    let mut extra = vec![0u32; blocks];
+    let mut counts = [0usize; 20];
+    let mut extra = [0u32; 20];
     for b in 0..blocks {
         let mut c = rd.decode_symbol_256(&PULSE_COUNT_PDF[rate_level]) as usize;
         let mut e = 0u32;
@@ -282,36 +289,33 @@ fn read_excitation_indexed(
         extra[b] = e;
     }
 
-    let mut q = vec![0i32; total];
     for b in 0..blocks {
-        split_block(rd, counts[b], 0, 0, 16, &mut q[b * 16..(b + 1) * 16]);
+        split_block(rd, counts[b], 0, 0, 16, &mut out[b * 16..(b + 1) * 16]);
     }
     for b in 0..blocks {
         if extra[b] == 0 {
             continue;
         }
         for j in 0..16 {
-            let mut value = q[b * 16 + j];
+            let mut value = out[b * 16 + j];
             for _ in 0..extra[b] {
                 value = 2 * value + rd.decode_symbol_256(&LSB_PDF) as i32;
             }
-            q[b * 16 + j] = value;
+            out[b * 16 + j] = value;
         }
     }
     for b in 0..blocks {
         let c = counts[b].min(6);
         for j in 0..16 {
             let at = b * 16 + j;
-            if q[at] > 0 {
+            if out[at] > 0 {
                 let sign = rd.decode_symbol_256(&SIGN_PDF[t as usize][c]);
                 if sign == 0 {
-                    q[at] = -q[at];
+                    out[at] = -out[at];
                 }
             }
         }
     }
-    q.truncate(n);
-    q
 }
 
 fn split_block(
@@ -322,16 +326,29 @@ fn split_block(
     len: usize,
     out: &mut [i32],
 ) {
-    if len == 1 {
-        out[offset] = pulses as i32;
-        return;
+    let mut stack = [(0usize, 0usize, 0usize, 0usize); 32];
+    let mut sp = 1usize;
+    stack[0] = (pulses, depth, offset, len);
+    while sp > 0 {
+        sp -= 1;
+        let (p, dep, off, l) = stack[sp];
+        if l == 1 {
+            out[off] = p as i32;
+            continue;
+        }
+        if p == 0 {
+            continue;
+        }
+        let left = rd.decode_symbol_256(SPLIT_PDF_FULL[dep][p - 1]) as usize;
+        let right = p - left;
+        let half = l / 2;
+        if right != 0 {
+            stack[sp] = (right, dep + 1, off + half, half);
+            sp += 1;
+        }
+        if left != 0 {
+            stack[sp] = (left, dep + 1, off, half);
+            sp += 1;
+        }
     }
-    if pulses == 0 {
-        return;
-    }
-    let left = rd.decode_symbol_256(SPLIT_PDF_FULL[depth][pulses - 1]) as usize;
-    let right = pulses - left;
-    let half = len / 2;
-    split_block(rd, left, depth + 1, offset, half, out);
-    split_block(rd, right, depth + 1, offset + half, half, out);
 }

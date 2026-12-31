@@ -8,9 +8,12 @@ pub const DEEMPHASIS: f32 = 27853.0 / 32768.0;
 
 /// Number of output history samples kept between frames.
 pub const HISTORY_SIZE: usize = 2048;
-/// Extra room for the current frame (at most 20 ms) plus the shifted MDCT
-/// output tail before trimming.
-const HISTORY_CAPACITY: usize = HISTORY_SIZE + 960 + 60;
+/// Extra room for up to two current frames (at most 20 ms each) plus the
+/// shifted MDCT output tail before trimming.
+const HISTORY_CAPACITY: usize = HISTORY_SIZE + 2 * 960 + 60;
+/// Largest history length kept between frames; ensures one maximum-size frame
+/// plus its MDCT tail always fits.
+const HISTORY_KEEP_MAX: usize = HISTORY_CAPACITY - 960 - 60;
 /// Largest CELT frame at 48 kHz (20 ms).
 const MAX_FRAME_SIZE: usize = 960;
 /// Largest spectrum including QEXT extra bands.
@@ -64,7 +67,9 @@ impl Default for SynthState {
 
 impl SynthState {
     pub fn history_slice(&self, channel: usize) -> Vec<f32> {
-        self.history[channel][..self.history_len[channel]].to_vec()
+        let len = self.history_len[channel].min(HISTORY_SIZE);
+        let start = self.history_len[channel] - len;
+        self.history[channel][start..start + len].to_vec()
     }
 
     pub fn set_history(&mut self, channel: usize, values: &[f32]) {
@@ -352,6 +357,130 @@ fn fft_direct(input: &[Complex], n: usize, output: &mut [Complex], trig: &MdctTr
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    fn av_opus_rvv_fft_radix2(
+        output: *mut f32,
+        tw1: *const f32,
+        tw2: *const f32,
+        tw3: *const f32,
+        tw4: *const f32,
+        m: usize,
+    );
+    fn av_opus_rvv_fft_radix3(
+        output: *mut f32,
+        tw1: *const f32,
+        tw2: *const f32,
+        tw3: *const f32,
+        tw4: *const f32,
+        m: usize,
+    );
+    fn av_opus_rvv_fft_radix4(
+        output: *mut f32,
+        tw1: *const f32,
+        tw2: *const f32,
+        tw3: *const f32,
+        tw4: *const f32,
+        m: usize,
+    );
+    fn av_opus_rvv_fft_radix5(
+        output: *mut f32,
+        tw1: *const f32,
+        tw2: *const f32,
+        tw3: *const f32,
+        tw4: *const f32,
+        m: usize,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    fn av_opus_rvv_mdct_pre(x: *const f32, h: usize, m: usize, pre: *const f32, out: *mut f32);
+    fn av_opus_rvv_mdct_post(
+        transformed: *const f32,
+        out: *mut f32,
+        h: usize,
+        m: usize,
+        post: *const f32,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+unsafe fn mdct_pre_rvv(x: &[f32], h: usize, m: usize, pre: &[Complex; MAX_FFT], out: *mut Complex) {
+    av_opus_rvv_mdct_pre(
+        x.as_ptr(),
+        h,
+        m,
+        pre.as_ptr() as *const f32,
+        out as *mut f32,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+unsafe fn mdct_post_rvv(
+    transformed: &[Complex],
+    out: &mut [f32],
+    h: usize,
+    m: usize,
+    post: &[Complex; MAX_FFT],
+) {
+    av_opus_rvv_mdct_post(
+        transformed.as_ptr() as *const f32,
+        out.as_mut_ptr(),
+        h,
+        m,
+        post.as_ptr() as *const f32,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+unsafe fn combine_radix2_rvv(block: &mut [Complex], m: usize, tw: &StageTwiddles) {
+    av_opus_rvv_fft_radix2(
+        block.as_mut_ptr() as *mut f32,
+        tw.tw1.as_ptr() as *const f32,
+        tw.tw1.as_ptr() as *const f32,
+        tw.tw1.as_ptr() as *const f32,
+        tw.tw1.as_ptr() as *const f32,
+        m,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+unsafe fn combine_radix3_rvv(block: &mut [Complex], m: usize, tw: &StageTwiddles) {
+    av_opus_rvv_fft_radix3(
+        block.as_mut_ptr() as *mut f32,
+        tw.tw1.as_ptr() as *const f32,
+        tw.tw2.as_ptr() as *const f32,
+        tw.tw1.as_ptr() as *const f32,
+        tw.tw1.as_ptr() as *const f32,
+        m,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+unsafe fn combine_radix4_rvv(block: &mut [Complex], m: usize, tw: &StageTwiddles) {
+    av_opus_rvv_fft_radix4(
+        block.as_mut_ptr() as *mut f32,
+        tw.tw1.as_ptr() as *const f32,
+        tw.tw2.as_ptr() as *const f32,
+        tw.tw3.as_ptr() as *const f32,
+        tw.tw1.as_ptr() as *const f32,
+        m,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+unsafe fn combine_radix5_rvv(block: &mut [Complex], m: usize, tw: &StageTwiddles) {
+    av_opus_rvv_fft_radix5(
+        block.as_mut_ptr() as *mut f32,
+        tw.tw1.as_ptr() as *const f32,
+        tw.tw2.as_ptr() as *const f32,
+        tw.tw3.as_ptr() as *const f32,
+        tw.tw4.as_ptr() as *const f32,
+        m,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn combine_block(
@@ -375,6 +504,32 @@ fn combine_block(
                     5 => combine_radix5_neon(block, m, tw),
                     _ => 0,
                 };
+            }
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    if use_simd && crate::simd::rvv_available() && m >= 4 {
+        if let Some(tw) = tw {
+            unsafe {
+                match r {
+                    2 => {
+                        combine_radix2_rvv(block, m, tw);
+                        return;
+                    }
+                    3 => {
+                        combine_radix3_rvv(block, m, tw);
+                        return;
+                    }
+                    4 => {
+                        combine_radix4_rvv(block, m, tw);
+                        return;
+                    }
+                    5 => {
+                        combine_radix5_rvv(block, m, tw);
+                        return;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -882,11 +1037,23 @@ fn inverse_mdct_impl(x: &[f32], out: &mut [f32], use_simd: bool) {
     let mut input_uninit = [std::mem::MaybeUninit::<Complex>::uninit(); MAX_FFT];
     let input_ptr = input_uninit.as_mut_ptr() as *mut Complex;
     #[allow(unused_mut)]
+    #[allow(unused_mut)]
     let mut start = 0usize;
     #[cfg(target_arch = "aarch64")]
-    if let Some(pre) = pre_table {
-        unsafe {
-            start = mdct_pre_neon(x, h, m, pre, input_ptr);
+    if use_simd && m >= 4 {
+        if let Some(pre) = pre_table {
+            unsafe {
+                start = mdct_pre_neon(x, h, m, pre, input_ptr);
+            }
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    if use_simd && crate::simd::rvv_available() && m >= 4 {
+        if let Some(pre) = pre_table {
+            unsafe {
+                mdct_pre_rvv(x, h, m, pre, input_ptr);
+            }
+            start = m;
         }
     }
     for n in start..m {
@@ -916,6 +1083,15 @@ fn inverse_mdct_impl(x: &[f32], out: &mut [f32], use_simd: bool) {
         if use_simd && m >= 4 {
             unsafe {
                 mdct_post_neon(transformed, out, h, m, post);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    if let Some(post) = post_table {
+        if use_simd && crate::simd::rvv_available() && m >= 4 {
+            unsafe {
+                mdct_post_rvv(transformed, out, h, m, post);
             }
             return;
         }
@@ -1120,11 +1296,10 @@ pub fn synthesize(
         };
 
         let mut hist_len = state.history_len[c];
-        if hist_len + frame_samples > HISTORY_CAPACITY {
-            let excess = hist_len + frame_samples - HISTORY_CAPACITY;
-            state.history[c].copy_within(excess..hist_len, 0);
-            state.history_len[c] -= excess;
-            hist_len = state.history_len[c];
+        if hist_len + frame_samples + 60 > HISTORY_CAPACITY {
+            state.history[c].copy_within(hist_len - HISTORY_SIZE..hist_len, 0);
+            state.history_len[c] = HISTORY_SIZE;
+            hist_len = HISTORY_SIZE;
         }
         let hist_end = hist_len + frame_samples;
 
@@ -1248,7 +1423,7 @@ pub fn synthesize(
     // Trim histories to the last HISTORY_SIZE samples.
     for c in 0..decode_channels {
         let hist_end = state.history_len[c] + frame_samples;
-        if hist_end > HISTORY_SIZE {
+        if hist_end > HISTORY_KEEP_MAX {
             state.history[c].copy_within(hist_end - HISTORY_SIZE..hist_end, 0);
             state.history_len[c] = HISTORY_SIZE;
         } else {
@@ -1327,6 +1502,47 @@ mod tests {
                     "h={h} j={j} got={} want={want}",
                     got[j]
                 );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn rvv_combine_matches_scalar() {
+        let trig = super::mdct_trig();
+        let plans = super::fft_plans();
+        for total in [60usize, 120, 240, 480] {
+            let plan = plans.plans[total].as_ref().unwrap();
+            let mut m = 1usize;
+            for &radix in plan.factors.iter().rev() {
+                let r = radix as usize;
+                let n = m * r;
+                if m >= 1 {
+                    let tw = &trig.stages[super::stage_index(n).unwrap()];
+                    let input: Vec<super::Complex> = (0..n)
+                        .map(|i| {
+                            let v = (i as f32 * 0.37 + 0.11).sin();
+                            super::Complex::new(v, (v * 1.7).cos())
+                        })
+                        .collect();
+                    let mut scalar = input.clone();
+                    let mut vector = input.clone();
+                    super::combine_block(&mut scalar, m, r, Some(tw), trig, false);
+                    super::combine_block(&mut vector, m, r, Some(tw), trig, true);
+                    for i in 0..n {
+                        assert_eq!(
+                            scalar[i].re.to_bits(),
+                            vector[i].re.to_bits(),
+                            "m={m} r={r} total={total} i={i} re"
+                        );
+                        assert_eq!(
+                            scalar[i].im.to_bits(),
+                            vector[i].im.to_bits(),
+                            "m={m} r={r} total={total} i={i} im"
+                        );
+                    }
+                }
+                m = n;
             }
         }
     }

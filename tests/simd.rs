@@ -376,3 +376,24 @@ fn silk_upsample_fir_matches_scalar_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn silk_lpc_dot_matches_scalar_bit_for_bit() {
+    let mut state = 0x0badf00du32;
+    for len in 1..=16usize {
+        for _ in 0..64 {
+            let z: Vec<i32> = (0..len)
+                .map(|_| (xorshift(&mut state) as i32) >> 8)
+                .collect();
+            let a: Vec<i32> = (0..len)
+                .map(|_| ((xorshift(&mut state) % 65535) as i32) - 32767)
+                .collect();
+            let seed = (xorshift(&mut state) as i32) >> 16;
+            assert_eq!(
+                simd::silk_lpc_dot_scalar(&z, &a, seed),
+                simd::silk_lpc_dot(&z, &a, seed),
+                "len={len}"
+            );
+        }
+    }
+}

@@ -64,6 +64,13 @@ Main types: `OpusDecoder`, `MultistreamDecoder`, `ProjectionDecoder`,
 cargo test
 ```
 
+For performance measurements, build the benchmark with the opt-in
+`release-opt` profile:
+
+```sh
+cargo build --profile release-opt --example bench_packets
+```
+
 The optional real-weight neural test runs when `OPUS_NEURAL_WEIGHTS` points
 to a reference `DNNw` weight file:
 

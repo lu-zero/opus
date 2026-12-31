@@ -57,7 +57,7 @@ pub fn fast_exp2(x: f32) -> f32 {
     let f = x - xi;
     let coeffs = [
         1.0f32,
-        0.69314718,
+        std::f32::consts::LN_2,
         0.24022651,
         0.05550411,
         0.009618129,
@@ -71,6 +71,37 @@ pub fn fast_exp2(x: f32) -> f32 {
     }
     let scale = f32::from_bits(((xi as i32 + 127) << 23) as u32);
     p * scale
+}
+
+/// Scalar reference for SILK's LPC synthesis dot product.
+///
+/// Computes `seed + sum_k ((z[k] as i64 * a[k] as i64) >> 16)` with wrapping
+/// 32-bit addition, matching the SILK synthesis loop exactly.
+#[inline]
+pub fn silk_lpc_dot_scalar(z: &[i32], a: &[i32], seed: i32) -> i32 {
+    let len = z.len().min(a.len());
+    let mut sum = seed;
+    for k in 0..len {
+        let term = ((z[k] as i64 * a[k] as i64) >> 16) as i32;
+        sum = sum.wrapping_add(term);
+    }
+    sum
+}
+
+/// SILK LPC synthesis dot product, dispatching to RVV where available.
+#[inline]
+pub fn silk_lpc_dot(z: &[i32], a: &[i32], seed: i32) -> i32 {
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_available() && z.len() == a.len() {
+            let mut sum: i64 = 0;
+            unsafe {
+                av_opus_rvv_lpc_dot(z.as_ptr(), a.as_ptr(), z.len(), &mut sum);
+            }
+            return seed.wrapping_add(sum as i32);
+        }
+    }
+    silk_lpc_dot_scalar(z, a, seed)
 }
 
 /// Scalar reference for SILK's fractional upsampler FIR stage.
@@ -150,9 +181,13 @@ pub fn silk_upsample_fir(
     }
     #[cfg(target_arch = "riscv64")]
     {
-        // On RVV the scalar loop calls `fir8_dot_i16`, which dispatches to
-        // the vector dot product when V is present.
-        silk_upsample_fir_rvv_dispatch(h, base, coefficients, frac_table, fo, fs, n_out, out);
+        if rvv_available() {
+            unsafe {
+                silk_upsample_fir_rvv(h, base, coefficients, frac_table, fo, fs, n_out, out);
+            }
+        } else {
+            silk_upsample_fir_scalar(h, base, coefficients, frac_table, fo, fs, n_out, out);
+        }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
     {
@@ -162,7 +197,7 @@ pub fn silk_upsample_fir(
 
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::too_many_arguments)]
-fn silk_upsample_fir_rvv_dispatch(
+unsafe fn silk_upsample_fir_rvv(
     h: &[i16],
     base: usize,
     coefficients: &[[i16; 8]; 12],
@@ -173,30 +208,29 @@ fn silk_upsample_fir_rvv_dispatch(
     out: &mut Vec<i32>,
 ) {
     out.clear();
-    out.reserve(n_out);
-    let delta = 2 * fs;
-    let single_step = delta < fo;
-    let mut j = 0usize;
-    let mut rem = 0usize;
-    for _ in 0..n_out {
-        let f = frac_table[rem] as usize;
-        let coeff = &coefficients[f];
-        let lo = base + j - 8;
-        let v = fir8_dot_i16(&h[lo..lo + 8], coeff);
-        out.push(lim16_local(rnd64_local(v, 15) as i32));
-        rem += delta;
-        if single_step {
-            if rem >= fo {
-                rem -= fo;
-                j += 1;
-            }
-        } else {
-            while rem >= fo {
-                rem -= fo;
-                j += 1;
-            }
-        }
+    if n_out == 0 {
+        return;
     }
+    if base < 8 || fo == 0 || fs == 0 {
+        return;
+    }
+    let last_numerator = 2 * (n_out - 1) * fs;
+    let j_max = last_numerator / fo;
+    if base + j_max > h.len() {
+        return;
+    }
+    out.reserve(n_out);
+    let h_start = h.as_ptr().add(base - 8);
+    av_opus_rvv_silk_upsample_fir(
+        h_start,
+        coefficients.as_ptr() as *const i16,
+        frac_table.as_ptr(),
+        out.as_mut_ptr(),
+        n_out,
+        fo,
+        2 * fs,
+    );
+    out.set_len(n_out);
 }
 
 /// aarch64 NEON implementation of SILK's fractional upsampler FIR stage.
@@ -287,10 +321,128 @@ pub fn overlap_add(hist: &mut [f32], base: usize, tails: &[f32], w: &[f32; 120],
             overlap_add_neon(hist, base, tails, w, count);
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_available() {
+            unsafe {
+                overlap_add_rvv(hist, base, tails, w, count);
+            }
+        } else {
+            overlap_add_scalar(hist, base, tails, w, count);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
     {
         overlap_add_scalar(hist, base, tails, w, count);
     }
+}
+
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    fn av_opus_rvv_overlap_add(hist: *mut f32, tails: *const f32, window: *const f32, count: usize);
+}
+
+#[cfg(target_arch = "riscv64")]
+unsafe fn overlap_add_rvv(
+    hist: &mut [f32],
+    base: usize,
+    tails: &[f32],
+    w: &[f32; 120],
+    count: usize,
+) {
+    av_opus_rvv_overlap_add(
+        hist.as_mut_ptr().add(base),
+        tails.as_ptr(),
+        w.as_ptr(),
+        count,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    fn av_opus_rvv_postfilter_comb(
+        x: *mut f32,
+        count: usize,
+        period: usize,
+        gain: f32,
+        g0: f32,
+        g1: f32,
+        g2: f32,
+    );
+    fn av_opus_rvv_postfilter_crossfade(
+        x: *mut f32,
+        count: usize,
+        from_period: usize,
+        to_period: usize,
+        window_sq: *const f32,
+        from_gain: f32,
+        fg0: f32,
+        fg1: f32,
+        fg2: f32,
+        to_gain: f32,
+        tg0: f32,
+        tg1: f32,
+        tg2: f32,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn postfilter_comb_add_rvv(
+    x: &mut [f32],
+    start: usize,
+    end: usize,
+    period: usize,
+    gain: f32,
+    g0: f32,
+    g1: f32,
+    g2: f32,
+) {
+    av_opus_rvv_postfilter_comb(
+        x.as_mut_ptr().add(start),
+        end - start,
+        period,
+        gain,
+        g0,
+        g1,
+        g2,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn postfilter_crossfade_add_rvv(
+    x: &mut [f32],
+    start: usize,
+    end: usize,
+    local_base: usize,
+    from_period: usize,
+    from_gain: f32,
+    fg0: f32,
+    fg1: f32,
+    fg2: f32,
+    to_period: usize,
+    to_gain: f32,
+    tg0: f32,
+    tg1: f32,
+    tg2: f32,
+    window_sq: &[f32; 120],
+) {
+    av_opus_rvv_postfilter_crossfade(
+        x.as_mut_ptr().add(start),
+        end - start,
+        from_period,
+        to_period,
+        window_sq.as_ptr().add(start - local_base),
+        from_gain,
+        fg0,
+        fg1,
+        fg2,
+        to_gain,
+        tg0,
+        tg1,
+        tg2,
+    );
 }
 
 /// Scalar reference for the constant-tap CELT post-filter loop.
@@ -335,7 +487,17 @@ pub fn postfilter_comb_add(
             postfilter_comb_add_neon(x, start, end, period, gain, g0, g1, g2);
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_available() {
+            unsafe {
+                postfilter_comb_add_rvv(x, start, end, period, gain, g0, g1, g2);
+            }
+        } else {
+            postfilter_comb_add_scalar(x, start, end, period, gain, g0, g1, g2);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
     {
         postfilter_comb_add_scalar(x, start, end, period, gain, g0, g1, g2);
     }
@@ -543,7 +705,49 @@ pub fn postfilter_crossfade_add(
             );
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_available() {
+            unsafe {
+                postfilter_crossfade_add_rvv(
+                    x,
+                    start,
+                    end,
+                    local_base,
+                    from_period,
+                    from_gain,
+                    fg0,
+                    fg1,
+                    fg2,
+                    to_period,
+                    to_gain,
+                    tg0,
+                    tg1,
+                    tg2,
+                    window_sq,
+                );
+            }
+        } else {
+            postfilter_crossfade_add_scalar(
+                x,
+                start,
+                end,
+                local_base,
+                from_period,
+                from_gain,
+                fg0,
+                fg1,
+                fg2,
+                to_period,
+                to_gain,
+                tg0,
+                tg1,
+                tg2,
+                window_sq,
+            );
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
     {
         postfilter_crossfade_add_scalar(
             x,
@@ -656,13 +860,21 @@ pub unsafe fn postfilter_comb_add_neon(
 }
 
 /// Scalar reference for an 8-tap signed 16-bit FIR dot product.
-#[inline]
+#[inline(always)]
 pub fn fir8_dot_i16_scalar(h: &[i16], c: &[i16; 8]) -> i64 {
-    let mut sum = 0i64;
-    for k in 0..8 {
-        sum = sum.wrapping_add(h[k] as i64 * c[k] as i64);
-    }
-    sum
+    let h = &h[..8];
+    let p0 = h[0] as i32 * c[0] as i32;
+    let p1 = h[1] as i32 * c[1] as i32;
+    let p2 = h[2] as i32 * c[2] as i32;
+    let p3 = h[3] as i32 * c[3] as i32;
+    let p4 = h[4] as i32 * c[4] as i32;
+    let p5 = h[5] as i32 * c[5] as i32;
+    let p6 = h[6] as i32 * c[6] as i32;
+    let p7 = h[7] as i32 * c[7] as i32;
+    (p0 as i64 + p1 as i64)
+        + (p2 as i64 + p3 as i64)
+        + (p4 as i64 + p5 as i64)
+        + (p6 as i64 + p7 as i64)
 }
 
 /// 8-tap signed 16-bit FIR dot product, using NEON/RVV when available.
@@ -675,15 +887,9 @@ pub fn fir8_dot_i16(h: &[i16], c: &[i16; 8]) -> i64 {
     #[cfg(target_arch = "riscv64")]
     {
         if rvv_available() {
-            let mut hi = [0i32; 8];
-            let mut ci = [0i32; 8];
-            for k in 0..8 {
-                hi[k] = h[k] as i32;
-                ci[k] = c[k] as i32;
-            }
             let mut result: i64 = 0;
             unsafe {
-                fir8_dot_rvv(hi.as_ptr(), ci.as_ptr(), &mut result);
+                fir8_dot_i16_rvv(h.as_ptr(), c.as_ptr(), &mut result);
             }
             return result;
         }
@@ -983,6 +1189,168 @@ av_opus_rvv_fir8_dot:
     ret
     .size av_opus_rvv_fir8_dot, .-av_opus_rvv_fir8_dot
 
+    .globl av_opus_rvv_fir8_dot_i16
+    .type av_opus_rvv_fir8_dot_i16, @function
+av_opus_rvv_fir8_dot_i16:
+    mv t5, a0
+    mv t6, a1
+    li t4, 8
+    li t1, 8
+    vsetvli t2, x0, e32, m1, ta, ma
+    bge t2, t1, .Lav_opus_rvv_fir8i16_cap_ok
+    mv t1, t2
+.Lav_opus_rvv_fir8i16_cap_ok:
+    vsetvli t2, x0, e64, m2, ta, ma
+    vmv.v.i v4, 0
+.Lav_opus_rvv_fir8i16_loop:
+    mv t3, t4
+    ble t3, t1, .Lav_opus_rvv_fir8i16_use_t3
+    mv t3, t1
+.Lav_opus_rvv_fir8i16_use_t3:
+    vsetvli t3, t3, e32, m1, ta, ma
+    vle16.v v0, (t5)
+    vle16.v v1, (t6)
+    vsext.vf2 v2, v0
+    vsext.vf2 v3, v1
+    vwmacc.vv v4, v2, v3
+    slli t2, t3, 1
+    add t5, t5, t2
+    add t6, t6, t2
+    sub t4, t4, t3
+    bnez t4, .Lav_opus_rvv_fir8i16_loop
+    vsetvli t2, x0, e64, m2, ta, ma
+    vmv.v.i v6, 0
+    vredsum.vs v6, v4, v6
+    vsetivli zero, 1, e64, m1, ta, ma
+    vse64.v v6, (a2)
+    ret
+    .size av_opus_rvv_fir8_dot_i16, .-av_opus_rvv_fir8_dot_i16
+
+    .globl av_opus_rvv_silk_upsample_fir
+    .type av_opus_rvv_silk_upsample_fir, @function
+av_opus_rvv_silk_upsample_fir:
+    addi sp, sp, -16
+    sd s0, 0(sp)
+    sd s1, 8(sp)
+    li t1, 8
+    vsetvli t2, x0, e32, m1, ta, ma
+    blt t2, t1, .Lav_opus_rvv_silk_slow_setup
+    vsetvli t2, x0, e64, m2, ta, ma
+    vmv.v.i v30, 0
+    beqz a4, .Lav_opus_rvv_silk_done
+    li s0, 0
+    li s1, 0
+.Lav_opus_rvv_silk_fast_output:
+    add t5, a2, s0
+    lbu t5, 0(t5)
+    slli t6, t5, 4
+    add t6, a1, t6
+    slli t5, s1, 1
+    add t5, a0, t5
+    vsetivli t3, 8, e32, m1, ta, ma
+    vle16.v v0, (t5)
+    vle16.v v1, (t6)
+    vsext.vf2 v2, v0
+    vsext.vf2 v3, v1
+    vwmul.vv v4, v2, v3
+    vsetivli zero, 8, e64, m2, ta, ma
+    vredsum.vs v6, v4, v30
+    vmv.x.s t2, v6
+    li t3, 16384
+    add t2, t2, t3
+    srai t2, t2, 15
+    li t3, 32767
+    bgt t2, t3, .Lav_opus_rvv_silk_fast_hi
+    li t3, -32768
+    blt t2, t3, .Lav_opus_rvv_silk_fast_lo
+.Lav_opus_rvv_silk_fast_store:
+    sw t2, 0(a3)
+    addi a3, a3, 4
+    add s0, s0, a6
+.Lav_opus_rvv_silk_fast_rem:
+    blt s0, a5, .Lav_opus_rvv_silk_fast_next
+    sub s0, s0, a5
+    addi s1, s1, 1
+    j .Lav_opus_rvv_silk_fast_rem
+.Lav_opus_rvv_silk_fast_next:
+    addi a4, a4, -1
+    bnez a4, .Lav_opus_rvv_silk_fast_output
+    j .Lav_opus_rvv_silk_done
+.Lav_opus_rvv_silk_fast_hi:
+    li t2, 32767
+    j .Lav_opus_rvv_silk_fast_store
+.Lav_opus_rvv_silk_fast_lo:
+    li t2, -32768
+    j .Lav_opus_rvv_silk_fast_store
+
+.Lav_opus_rvv_silk_slow_setup:
+    mv t1, t2
+    beqz a4, .Lav_opus_rvv_silk_done
+    li s0, 0
+    li s1, 0
+.Lav_opus_rvv_silk_output:
+    add t5, a2, s0
+    lbu t5, 0(t5)
+    slli t6, t5, 4
+    add t6, a1, t6
+    slli t5, s1, 1
+    add t5, a0, t5
+    vsetvli t2, x0, e64, m2, ta, ma
+    vmv.v.i v4, 0
+    li t4, 8
+.Lav_opus_rvv_silk_dot:
+    mv t3, t4
+    ble t3, t1, .Lav_opus_rvv_silk_use_t3
+    mv t3, t1
+.Lav_opus_rvv_silk_use_t3:
+    vsetvli t3, t3, e32, m1, ta, ma
+    vle16.v v0, (t5)
+    vle16.v v1, (t6)
+    vsext.vf2 v2, v0
+    vsext.vf2 v3, v1
+    vwmacc.vv v4, v2, v3
+    slli t2, t3, 1
+    add t5, t5, t2
+    add t6, t6, t2
+    sub t4, t4, t3
+    bnez t4, .Lav_opus_rvv_silk_dot
+    vsetvli t2, x0, e64, m2, ta, ma
+    vmv.v.i v6, 0
+    vredsum.vs v6, v4, v6
+    vmv.x.s t2, v6
+    li t3, 16384
+    add t2, t2, t3
+    srai t2, t2, 15
+    li t3, 32767
+    bgt t2, t3, .Lav_opus_rvv_silk_hi
+    li t3, -32768
+    blt t2, t3, .Lav_opus_rvv_silk_lo
+.Lav_opus_rvv_silk_store:
+    sw t2, 0(a3)
+    addi a3, a3, 4
+    add s0, s0, a6
+.Lav_opus_rvv_silk_rem:
+    blt s0, a5, .Lav_opus_rvv_silk_next
+    sub s0, s0, a5
+    addi s1, s1, 1
+    j .Lav_opus_rvv_silk_rem
+.Lav_opus_rvv_silk_next:
+    addi a4, a4, -1
+    bnez a4, .Lav_opus_rvv_silk_output
+    j .Lav_opus_rvv_silk_done
+.Lav_opus_rvv_silk_hi:
+    li t2, 32767
+    j .Lav_opus_rvv_silk_store
+.Lav_opus_rvv_silk_lo:
+    li t2, -32768
+    j .Lav_opus_rvv_silk_store
+.Lav_opus_rvv_silk_done:
+    ld s0, 0(sp)
+    ld s1, 8(sp)
+    addi sp, sp, 16
+    ret
+    .size av_opus_rvv_silk_upsample_fir, .-av_opus_rvv_silk_upsample_fir
+
     .globl av_opus_rvv_rotate_chunk
     .type av_opus_rvv_rotate_chunk, @function
 av_opus_rvv_rotate_chunk:
@@ -1006,6 +1374,557 @@ av_opus_rvv_rotate_chunk:
 .Lav_opus_rvv_rot_done:
     ret
     .size av_opus_rvv_rotate_chunk, .-av_opus_rvv_rotate_chunk
+    .globl av_opus_rvv_fft_radix2
+    .type av_opus_rvv_fft_radix2, @function
+av_opus_rvv_fft_radix2:
+    mv a6, a5
+    slli a5, a5, 3
+.Lav_opus_rvv_fft2_loop:
+    beqz a6, .Lav_opus_rvv_fft2_done
+    vsetvli t0, a6, e32, m1, ta, ma
+    vlseg2e32.v v0, (a0)
+    add t1, a0, a5
+    vlseg2e32.v v2, (t1)
+    vlseg2e32.v v4, (a1)
+    vfmul.vv v6, v3, v5
+    vfneg.v v6, v6
+    vfmacc.vv v6, v2, v4
+    vfmul.vv v7, v3, v4
+    vfmacc.vv v7, v2, v5
+    vfadd.vv v8, v0, v6
+    vfadd.vv v9, v1, v7
+    vfsub.vv v10, v0, v6
+    vfsub.vv v11, v1, v7
+    vsseg2e32.v v8, (a0)
+    vsseg2e32.v v10, (t1)
+    slli t1, t0, 3
+    add a0, a0, t1
+    add a1, a1, t1
+    sub a6, a6, t0
+    j .Lav_opus_rvv_fft2_loop
+.Lav_opus_rvv_fft2_done:
+    ret
+    .size av_opus_rvv_fft_radix2, .-av_opus_rvv_fft_radix2
+
+    .globl av_opus_rvv_fft_radix3
+    .type av_opus_rvv_fft_radix3, @function
+av_opus_rvv_fft_radix3:
+    li t6, 0xbf000000
+    fmv.w.x ft0, t6
+    li t6, 0xbf5db3d7
+    fmv.w.x ft1, t6
+    mv a6, a5
+    slli a5, a5, 3
+.Lav_opus_rvv_fft3_loop:
+    beqz a6, .Lav_opus_rvv_fft3_done
+    vsetvli t0, a6, e32, m1, ta, ma
+    vlseg2e32.v v0, (a0)
+    add t1, a0, a5
+    vlseg2e32.v v2, (t1)
+    add t2, t1, a5
+    vlseg2e32.v v4, (t2)
+    vlseg2e32.v v6, (a1)
+    vlseg2e32.v v8, (a2)
+    vfmul.vv v10, v3, v7
+    vfneg.v v10, v10
+    vfmacc.vv v10, v2, v6
+    vfmul.vv v11, v3, v6
+    vfmacc.vv v11, v2, v7
+    vfmul.vv v12, v5, v9
+    vfneg.v v12, v12
+    vfmacc.vv v12, v4, v8
+    vfmul.vv v13, v5, v8
+    vfmacc.vv v13, v4, v9
+    vfadd.vv v14, v0, v10
+    vfadd.vv v15, v1, v11
+    vfadd.vv v14, v14, v12
+    vfadd.vv v15, v15, v13
+    vfadd.vv v16, v10, v12
+    vfadd.vv v17, v11, v13
+    vfsub.vv v18, v10, v12
+    vfsub.vv v19, v11, v13
+    vfmul.vf v20, v16, ft0
+    vfmul.vf v21, v17, ft0
+    vfadd.vv v20, v20, v0
+    vfadd.vv v21, v21, v1
+    vfmul.vf v22, v19, ft1
+    vfneg.v v22, v22
+    vfmul.vf v23, v18, ft1
+    vfadd.vv v24, v20, v22
+    vfadd.vv v25, v21, v23
+    vfsub.vv v26, v20, v22
+    vfsub.vv v27, v21, v23
+    vsseg2e32.v v14, (a0)
+    vsseg2e32.v v24, (t1)
+    vsseg2e32.v v26, (t2)
+    slli t1, t0, 3
+    add a0, a0, t1
+    add a1, a1, t1
+    add a2, a2, t1
+    sub a6, a6, t0
+    j .Lav_opus_rvv_fft3_loop
+.Lav_opus_rvv_fft3_done:
+    ret
+    .size av_opus_rvv_fft_radix3, .-av_opus_rvv_fft_radix3
+
+    .globl av_opus_rvv_fft_radix4
+    .type av_opus_rvv_fft_radix4, @function
+av_opus_rvv_fft_radix4:
+    mv a6, a5
+    slli a5, a5, 3
+.Lav_opus_rvv_fft4_loop:
+    beqz a6, .Lav_opus_rvv_fft4_done
+    vsetvli t0, a6, e32, m1, ta, ma
+    vlseg2e32.v v0, (a0)
+    add t1, a0, a5
+    vlseg2e32.v v2, (t1)
+    add t2, t1, a5
+    vlseg2e32.v v4, (t2)
+    add t3, t2, a5
+    vlseg2e32.v v6, (t3)
+    vlseg2e32.v v8, (a1)
+    vlseg2e32.v v10, (a2)
+    vlseg2e32.v v12, (a3)
+    vfmul.vv v14, v3, v9
+    vfneg.v v14, v14
+    vfmacc.vv v14, v2, v8
+    vfmul.vv v15, v3, v8
+    vfmacc.vv v15, v2, v9
+    vfmul.vv v16, v5, v11
+    vfneg.v v16, v16
+    vfmacc.vv v16, v4, v10
+    vfmul.vv v17, v5, v10
+    vfmacc.vv v17, v4, v11
+    vfmul.vv v18, v7, v13
+    vfneg.v v18, v18
+    vfmacc.vv v18, v6, v12
+    vfmul.vv v19, v7, v12
+    vfmacc.vv v19, v6, v13
+    vfadd.vv v20, v0, v16
+    vfadd.vv v21, v1, v17
+    vfsub.vv v22, v0, v16
+    vfsub.vv v23, v1, v17
+    vfadd.vv v24, v14, v18
+    vfadd.vv v25, v15, v19
+    vfsub.vv v26, v14, v18
+    vfsub.vv v27, v15, v19
+    vfadd.vv v28, v20, v24
+    vfadd.vv v29, v21, v25
+    vfsub.vv v30, v22, v27
+    vfadd.vv v31, v23, v26
+    vfsub.vv v8, v20, v24
+    vfsub.vv v9, v21, v25
+    vfadd.vv v10, v22, v27
+    vfsub.vv v11, v23, v26
+    vsseg2e32.v v28, (a0)
+    vsseg2e32.v v10, (t1)
+    vsseg2e32.v v8, (t2)
+    vsseg2e32.v v30, (t3)
+    slli t1, t0, 3
+    add a0, a0, t1
+    add a1, a1, t1
+    add a2, a2, t1
+    add a3, a3, t1
+    sub a6, a6, t0
+    j .Lav_opus_rvv_fft4_loop
+.Lav_opus_rvv_fft4_done:
+    ret
+    .size av_opus_rvv_fft_radix4, .-av_opus_rvv_fft_radix4
+
+    .globl av_opus_rvv_fft_radix5
+    .type av_opus_rvv_fft_radix5, @function
+av_opus_rvv_fft_radix5:
+    li t6, 0x3e9e377a
+    fmv.w.x ft0, t6
+    li t6, 0xbf737870
+    fmv.w.x ft1, t6
+    li t6, 0xbf4f1bbd
+    fmv.w.x ft2, t6
+    li t6, 0xbf167918
+    fmv.w.x ft3, t6
+    mv a6, a5
+    slli a5, a5, 3
+.Lav_opus_rvv_fft5_loop:
+    beqz a6, .Lav_opus_rvv_fft5_done
+    vsetvli t0, a6, e32, m1, ta, ma
+    vlseg2e32.v v0, (a0)
+    add t1, a0, a5
+    vlseg2e32.v v2, (t1)
+    add t2, t1, a5
+    vlseg2e32.v v4, (t2)
+    add t3, t2, a5
+    vlseg2e32.v v6, (t3)
+    add t4, t3, a5
+    vlseg2e32.v v8, (t4)
+    vlseg2e32.v v10, (a1)
+    vlseg2e32.v v12, (a2)
+    vlseg2e32.v v14, (a3)
+    vlseg2e32.v v16, (a4)
+    vfmul.vv v18, v3, v11
+    vfneg.v v18, v18
+    vfmacc.vv v18, v2, v10
+    vfmul.vv v19, v3, v10
+    vfmacc.vv v19, v2, v11
+    vfmul.vv v20, v5, v13
+    vfneg.v v20, v20
+    vfmacc.vv v20, v4, v12
+    vfmul.vv v21, v5, v12
+    vfmacc.vv v21, v4, v13
+    vfmul.vv v22, v7, v15
+    vfneg.v v22, v22
+    vfmacc.vv v22, v6, v14
+    vfmul.vv v23, v7, v14
+    vfmacc.vv v23, v6, v15
+    vfmul.vv v24, v9, v17
+    vfneg.v v24, v24
+    vfmacc.vv v24, v8, v16
+    vfmul.vv v25, v9, v16
+    vfmacc.vv v25, v8, v17
+    vfadd.vv v2, v18, v24
+    vfadd.vv v3, v19, v25
+    vfsub.vv v4, v18, v24
+    vfsub.vv v5, v19, v25
+    vfadd.vv v6, v20, v22
+    vfadd.vv v7, v21, v23
+    vfsub.vv v8, v20, v22
+    vfsub.vv v9, v21, v23
+    vfadd.vv v10, v0, v2
+    vfadd.vv v11, v1, v3
+    vfadd.vv v10, v10, v6
+    vfadd.vv v11, v11, v7
+    vfmul.vf v12, v2, ft0
+    vfmul.vf v13, v3, ft0
+    vfmul.vf v14, v6, ft2
+    vfmul.vf v15, v7, ft2
+    vfmul.vf v16, v4, ft1
+    vfmul.vf v17, v5, ft1
+    vfmul.vf v26, v8, ft3
+    vfmul.vf v27, v9, ft3
+    vfneg.v v18, v17
+    vmv.v.v v19, v16
+    vfneg.v v20, v27
+    vmv.v.v v21, v26
+    vfadd.vv v22, v0, v12
+    vfadd.vv v23, v1, v13
+    vfadd.vv v22, v22, v14
+    vfadd.vv v23, v23, v15
+    vfadd.vv v24, v22, v18
+    vfadd.vv v25, v23, v19
+    vfadd.vv v24, v24, v20
+    vfadd.vv v25, v25, v21
+    vfsub.vv v28, v22, v18
+    vfsub.vv v29, v23, v19
+    vfsub.vv v28, v28, v20
+    vfsub.vv v29, v29, v21
+    vfmul.vf v12, v2, ft2
+    vfmul.vf v13, v3, ft2
+    vfmul.vf v14, v6, ft0
+    vfmul.vf v15, v7, ft0
+    vfmul.vf v16, v4, ft3
+    vfmul.vf v17, v5, ft3
+    vfmul.vf v26, v8, ft1
+    vfmul.vf v27, v9, ft1
+    vfneg.v v18, v17
+    vmv.v.v v19, v16
+    vfneg.v v20, v27
+    vmv.v.v v21, v26
+    vfadd.vv v22, v0, v12
+    vfadd.vv v23, v1, v13
+    vfadd.vv v22, v22, v14
+    vfadd.vv v23, v23, v15
+    vfsub.vv v30, v22, v18
+    vfsub.vv v31, v23, v19
+    vfadd.vv v30, v30, v20
+    vfadd.vv v31, v31, v21
+    vfadd.vv v18, v22, v18
+    vfadd.vv v19, v23, v19
+    vfsub.vv v18, v18, v20
+    vfsub.vv v19, v19, v21
+    vsseg2e32.v v10, (a0)
+    vsseg2e32.v v24, (t1)
+    vsseg2e32.v v18, (t2)
+    vsseg2e32.v v30, (t3)
+    vsseg2e32.v v28, (t4)
+    slli t1, t0, 3
+    add a0, a0, t1
+    add a1, a1, t1
+    add a2, a2, t1
+    add a3, a3, t1
+    add a4, a4, t1
+    sub a6, a6, t0
+    j .Lav_opus_rvv_fft5_loop
+.Lav_opus_rvv_fft5_done:
+    ret
+    .size av_opus_rvv_fft_radix5, .-av_opus_rvv_fft_radix5
+
+
+    .globl av_opus_rvv_postfilter_comb
+    .type av_opus_rvv_postfilter_comb, @function
+av_opus_rvv_postfilter_comb:
+    addi a4, a2, -2
+    slli a2, a2, 2
+    sub a3, a0, a2
+.Lav_opus_rvv_pfcomb_loop:
+    beqz a1, .Lav_opus_rvv_pfcomb_done
+    mv t2, a1
+    ble t2, a4, .Lav_opus_rvv_pfcomb_cap
+    mv t2, a4
+.Lav_opus_rvv_pfcomb_cap:
+    vsetvli t0, t2, e32, m1, ta, ma
+    addi t1, a3, -8
+    vle32.v v0, (t1)
+    addi t1, a3, -4
+    vle32.v v1, (t1)
+    vle32.v v2, (a3)
+    addi t1, a3, 4
+    vle32.v v3, (t1)
+    addi t1, a3, 8
+    vle32.v v4, (t1)
+    vfmul.vf v5, v2, fa1
+    vfadd.vv v6, v3, v1
+    vfmul.vf v6, v6, fa2
+    vfadd.vv v7, v4, v0
+    vfmul.vf v7, v7, fa3
+    vfadd.vv v5, v5, v6
+    vfadd.vv v5, v5, v7
+    vfmul.vf v5, v5, fa0
+    vle32.v v8, (a0)
+    vfadd.vv v8, v8, v5
+    vse32.v v8, (a0)
+    slli t1, t0, 2
+    add a0, a0, t1
+    add a3, a3, t1
+    sub a1, a1, t0
+    j .Lav_opus_rvv_pfcomb_loop
+.Lav_opus_rvv_pfcomb_done:
+    ret
+    .size av_opus_rvv_postfilter_comb, .-av_opus_rvv_postfilter_comb
+
+    .globl av_opus_rvv_postfilter_crossfade
+    .type av_opus_rvv_postfilter_crossfade, @function
+av_opus_rvv_postfilter_crossfade:
+    mv a5, a2
+    ble a2, a3, .Lav_opus_rvv_pfx_min
+    mv a5, a3
+.Lav_opus_rvv_pfx_min:
+    addi a5, a5, -2
+    slli a2, a2, 2
+    slli a3, a3, 2
+    sub a6, a0, a2
+    sub a7, a0, a3
+    li t5, 0x3f800000
+    fmv.w.x ft0, t5
+    vsetvli t5, x0, e32, m1, ta, ma
+    vfmv.v.f v31, ft0
+.Lav_opus_rvv_pfx_loop:
+    beqz a1, .Lav_opus_rvv_pfx_done
+    mv t2, a1
+    ble t2, a5, .Lav_opus_rvv_pfx_cap
+    mv t2, a5
+.Lav_opus_rvv_pfx_cap:
+    vsetvli t0, t2, e32, m1, ta, ma
+    addi t1, a6, -8
+    vle32.v v0, (t1)
+    addi t1, a6, -4
+    vle32.v v1, (t1)
+    vle32.v v2, (a6)
+    addi t1, a6, 4
+    vle32.v v3, (t1)
+    addi t1, a6, 8
+    vle32.v v4, (t1)
+    vfmul.vf v5, v2, fa1
+    vfadd.vv v6, v3, v1
+    vfmul.vf v6, v6, fa2
+    vfadd.vv v7, v4, v0
+    vfmul.vf v7, v7, fa3
+    vfadd.vv v5, v5, v6
+    vfadd.vv v5, v5, v7
+    vfmul.vf v8, v5, fa0
+    addi t1, a7, -8
+    vle32.v v9, (t1)
+    addi t1, a7, -4
+    vle32.v v10, (t1)
+    vle32.v v11, (a7)
+    addi t1, a7, 4
+    vle32.v v12, (t1)
+    addi t1, a7, 8
+    vle32.v v13, (t1)
+    vfmul.vf v14, v11, fa5
+    vfadd.vv v15, v12, v10
+    vfmul.vf v15, v15, fa6
+    vfadd.vv v16, v13, v9
+    vfmul.vf v16, v16, fa7
+    vfadd.vv v14, v14, v15
+    vfadd.vv v14, v14, v16
+    vfmul.vf v17, v14, fa4
+    vle32.v v18, (a4)
+    vfsub.vv v19, v31, v18
+    vfmul.vv v20, v19, v8
+    vfmul.vv v21, v18, v17
+    vfadd.vv v20, v20, v21
+    vle32.v v22, (a0)
+    vfadd.vv v22, v22, v20
+    vse32.v v22, (a0)
+    slli t1, t0, 2
+    add a0, a0, t1
+    add a4, a4, t1
+    add a6, a6, t1
+    add a7, a7, t1
+    sub a1, a1, t0
+    j .Lav_opus_rvv_pfx_loop
+.Lav_opus_rvv_pfx_done:
+    ret
+    .size av_opus_rvv_postfilter_crossfade, .-av_opus_rvv_postfilter_crossfade
+
+
+    .globl av_opus_rvv_mdct_pre
+    .type av_opus_rvv_mdct_pre, @function
+av_opus_rvv_mdct_pre:
+    mv a6, a0
+    mv a5, a1
+.Lav_opus_rvv_mdctpre_loop:
+    beqz a2, .Lav_opus_rvv_mdctpre_done
+    vsetvli t0, a2, e32, m1, ta, ma
+    vid.v v20
+    addi t1, t0, -1
+    vrsub.vx v20, v20, t1
+    vlseg2e32.v v0, (a0)
+    slli t2, t0, 1
+    sub a5, a5, t2
+    slli t2, a5, 2
+    add t2, a6, t2
+    vlseg2e32.v v2, (t2)
+    vrgather.vv v4, v3, v20
+    vfneg.v v1, v0
+    vlseg2e32.v v6, (a3)
+    vfmul.vv v8, v1, v7
+    vfneg.v v8, v8
+    vfmacc.vv v8, v4, v6
+    vfmul.vv v9, v1, v6
+    vfmacc.vv v9, v4, v7
+    vsseg2e32.v v8, (a4)
+    slli t2, t0, 3
+    add a0, a0, t2
+    add a3, a3, t2
+    add a4, a4, t2
+    sub a2, a2, t0
+    j .Lav_opus_rvv_mdctpre_loop
+.Lav_opus_rvv_mdctpre_done:
+    ret
+    .size av_opus_rvv_mdct_pre, .-av_opus_rvv_mdct_pre
+
+    .globl av_opus_rvv_mdct_post
+    .type av_opus_rvv_mdct_post, @function
+av_opus_rvv_mdct_post:
+    mv a5, a1
+    mv a7, a2
+    li t5, 8
+.Lav_opus_rvv_mdctpost_loop:
+    beqz a3, .Lav_opus_rvv_mdctpost_done
+    vsetvli t0, a3, e32, m1, ta, ma
+    vlseg2e32.v v0, (a0)
+    vlseg2e32.v v2, (a4)
+    vfmul.vv v4, v1, v3
+    vfneg.v v4, v4
+    vfmacc.vv v4, v0, v2
+    vfmul.vv v5, v1, v2
+    vfmacc.vv v5, v0, v3
+    vid.v v20
+    addi t1, t0, -1
+    vrsub.vx v20, v20, t1
+    vrgather.vv v21, v5, v20
+    vsse32.v v4, (a5), t5
+    slli t2, t0, 1
+    sub a7, a7, t2
+    addi t2, a7, 1
+    slli t2, t2, 2
+    add t2, a1, t2
+    vsse32.v v21, (t2), t5
+    slli t2, t0, 3
+    add a0, a0, t2
+    add a4, a4, t2
+    add a5, a5, t2
+    sub a3, a3, t0
+    j .Lav_opus_rvv_mdctpost_loop
+.Lav_opus_rvv_mdctpost_done:
+    ret
+    .size av_opus_rvv_mdct_post, .-av_opus_rvv_mdct_post
+
+
+    .globl av_opus_rvv_overlap_add
+    .type av_opus_rvv_overlap_add, @function
+av_opus_rvv_overlap_add:
+    li t3, 0
+.Lav_opus_rvv_ovla_loop:
+    beqz a3, .Lav_opus_rvv_ovla_done
+    vsetvli t0, a3, e32, m1, ta, ma
+    slli t4, t3, 2
+    add t5, a0, t4
+    slli t2, t0, 2
+    li t6, 480
+    sub t6, t6, t4
+    sub t6, t6, t2
+    add t6, a0, t6
+    add a5, a2, t4
+    li a4, 480
+    sub a4, a4, t4
+    sub a4, a4, t2
+    add a4, a2, a4
+    add a6, a1, t4
+    vle32.v v1, (a6)
+    vle32.v v2, (t6)
+    vle32.v v3, (a4)
+    vle32.v v4, (a5)
+    vid.v v20
+    addi t1, t0, -1
+    vrsub.vx v20, v20, t1
+    vrgather.vv v5, v2, v20
+    vrgather.vv v6, v3, v20
+    vfmul.vv v7, v1, v6
+    vfmul.vv v8, v5, v4
+    vfsub.vv v7, v7, v8
+    vfmul.vv v9, v1, v4
+    vfmul.vv v10, v5, v6
+    vfadd.vv v9, v9, v10
+    vrgather.vv v11, v9, v20
+    vse32.v v7, (t5)
+    vse32.v v11, (t6)
+    add t3, t3, t0
+    sub a3, a3, t0
+    j .Lav_opus_rvv_ovla_loop
+.Lav_opus_rvv_ovla_done:
+    ret
+    .size av_opus_rvv_overlap_add, .-av_opus_rvv_overlap_add
+
+
+    .globl av_opus_rvv_lpc_dot
+    .type av_opus_rvv_lpc_dot, @function
+av_opus_rvv_lpc_dot:
+    vsetvli t2, x0, e64, m2, ta, ma
+    vmv.v.i v4, 0
+.Lav_opus_rvv_lpcdot_loop:
+    beqz a2, .Lav_opus_rvv_lpcdot_done
+    vsetvli t0, a2, e32, m1, ta, ma
+    vle32.v v0, (a0)
+    vle32.v v1, (a1)
+    vwmul.vv v2, v0, v1
+    vsetvli zero, t0, e64, m2, ta, ma
+    vsra.vi v2, v2, 16
+    vadd.vv v4, v4, v2
+    slli t1, t0, 2
+    add a0, a0, t1
+    add a1, a1, t1
+    sub a2, a2, t0
+    j .Lav_opus_rvv_lpcdot_loop
+.Lav_opus_rvv_lpcdot_done:
+    vsetvli t2, x0, e64, m2, ta, ma
+    vmv.v.i v6, 0
+    vredsum.vs v6, v4, v6
+    vsetivli zero, 1, e64, m1, ta, ma
+    vse64.v v6, (a3)
+    ret
+    .size av_opus_rvv_lpc_dot, .-av_opus_rvv_lpc_dot
+
     .option pop
     "#
 );
@@ -1015,6 +1934,17 @@ extern "C" {
     fn av_opus_rvv_scale(input: *const i32, output: *mut f32, len: usize, scale: f32);
     fn av_opus_rvv_rotate_chunk(u: *mut f32, v: *mut f32, len: usize, a: f32, b: f32);
     fn av_opus_rvv_fir8_dot(h: *const i32, c: *const i32, out: *mut i64);
+    fn av_opus_rvv_fir8_dot_i16(h: *const i16, c: *const i16, out: *mut i64);
+    fn av_opus_rvv_lpc_dot(z: *const i32, a: *const i32, len: usize, out: *mut i64);
+    fn av_opus_rvv_silk_upsample_fir(
+        h_start: *const i16,
+        coefficients: *const i16,
+        frac_table: *const u8,
+        out: *mut i32,
+        n_out: usize,
+        fo: usize,
+        delta: usize,
+    );
 }
 
 /// RISC-V RVV 1.0 implementation of [`pvq_scale`].
@@ -1028,6 +1958,12 @@ pub unsafe fn pvq_scale_rvv(input: &[i32], scale: f32, out: &mut [f32]) {
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn fir8_dot_rvv(h: *const i32, c: *const i32, out: *mut i64) {
     av_opus_rvv_fir8_dot(h, c, out);
+}
+
+/// RISC-V RVV 1.0 implementation of [`fir8_dot_i16`].
+#[cfg(target_arch = "riscv64")]
+pub unsafe fn fir8_dot_i16_rvv(h: *const i16, c: *const i16, out: *mut i64) {
+    av_opus_rvv_fir8_dot_i16(h, c, out);
 }
 
 /// RISC-V RVV 1.0 implementation of [`pvq_rotate_pass`].

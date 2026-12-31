@@ -85,6 +85,7 @@ pub struct BandContext<'a, 'b, 'c> {
     pub x_balance: i32,
     pub last_xt: i32,
     pub extra: bool,
+    pub pvq_scratch: [i32; PVQ_MAX_N],
 }
 
 impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
@@ -431,10 +432,10 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             normalize_and_spread_with_k(&y, gain, blocks, self.spread, k, &mut out[..n]);
             mask
         } else {
-            let mut y = [0i32; PVQ_MAX_N];
-            decode_vector_into(self.rd, n, k, &mut y[..n]);
-            let mask = collapse_mask(&y[..n], blocks);
-            normalize_and_spread_with_k(&y[..n], gain, blocks, self.spread, k, &mut out[..n]);
+            let y = &mut self.pvq_scratch[..n];
+            decode_vector_into(self.rd, n, k, y);
+            let mask = collapse_mask(y, blocks);
+            normalize_and_spread_with_k(y, gain, blocks, self.spread, k, &mut out[..n]);
             mask
         }
     }
@@ -1108,7 +1109,9 @@ fn reorder(x: &mut [f32], stride: usize, run: usize, special_order: bool, forwar
     } else {
         (0..stride).collect()
     };
-    let old = x.to_vec();
+    let mut old = [0.0f32; PVQ_MAX_N];
+    let len = x.len().min(PVQ_MAX_N);
+    old[..len].copy_from_slice(&x[..len]);
     for s in 0..stride {
         for j in 0..run {
             if forward {
@@ -1206,6 +1209,7 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
         x_balance: 0,
         last_xt: 0,
         extra,
+        pvq_scratch: [0; PVQ_MAX_N],
     };
     let spectrum_len = if extra { 240 * m } else { 120 * m };
     let mut spectrum: [Vec<f32>; 2] = [vec![0.0; spectrum_len], vec![0.0; spectrum_len]];

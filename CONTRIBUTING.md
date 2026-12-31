@@ -12,6 +12,13 @@ cargo fmt --all -- --check
 cargo clippy --all-targets
 ```
 
+For performance measurements, an opt-in profile with LTO and one codegen unit
+is available (default `release` is left untouched):
+
+```sh
+cargo build --profile release-opt --example bench_packets
+```
+
 Tests that need the external neural weights are skipped unless the environment
 variable is set:
 

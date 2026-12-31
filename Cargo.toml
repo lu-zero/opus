@@ -21,7 +21,7 @@ path = "src/lib.rs"
 [profile.test]
 opt-level = 2
 
-[profile.release]
+[profile.release-opt]
+inherits = "release"
 lto = "fat"
 codegen-units = 1
-panic = "abort"

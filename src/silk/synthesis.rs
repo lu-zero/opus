@@ -62,9 +62,9 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
     }
     let m = channel.history.len();
     channel.history.resize(m + n, 0);
-    let mut z = vec![0i32; m + n];
+    let mut z = [0i32; 640];
     z[m - 16..m].copy_from_slice(&channel.filter_memory);
-    let mut r = vec![0i32; m + n];
+    let mut r = [0i32; 640];
 
     let was_lost = channel.was_lost;
     let previous_signal = channel.last_signal;
@@ -143,6 +143,10 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
             }
         }
 
+        let mut a_rev = [0i32; 16];
+        for k in 0..d {
+            a_rev[k] = a[d - 1 - k];
+        }
         macro_rules! filter_loop {
             ($d:expr, $seed:expr) => {{
                 for i in start..end {
@@ -156,12 +160,8 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
                         x = x.wrapping_add(lt.wrapping_shl(1));
                         r[i] = x.wrapping_shl(1);
                     }
-                    let prev = &z[i - $d..i];
-                    let mut filter_sum: i32 = $seed;
-                    for k in 0..$d {
-                        filter_sum = filter_sum.wrapping_add(mul16(prev[$d - 1 - k], a[k]));
-                    }
-                    filter_sum = filter_sum.clamp(-(1 << 27), (1 << 27) - 1);
+                    let filter_sum = crate::simd::silk_lpc_dot(&z[i - $d..i], &a_rev[..$d], $seed);
+                    let filter_sum = filter_sum.clamp(-(1 << 27), (1 << 27) - 1);
                     z[i] = lim32(x as i64 + (filter_sum as i64) * 16);
                     channel.history[i] = lim16(rnd(mul16(z[i], k_gain >> 6), 8));
                 }
