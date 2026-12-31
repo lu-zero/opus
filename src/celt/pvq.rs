@@ -219,14 +219,18 @@ pub fn decode_vector_into(rd: &mut RangeDecoder, n: usize, k: usize, out: &mut [
         out[..n].fill(0);
         return;
     }
-    let total = vector_count_wide(n, k);
-    let index = if total > u32::MAX as u128 {
-        // This is outside the usable codebook domain. Keep corrupt input
-        // memory-safe and deterministic.
-        rd.decode_uint(u32::MAX) as u128
-    } else {
-        rd.decode_uint(total as u32) as u128
-    };
+    if n <= PVQ_MAX_N && k <= PVQ_MAX_K {
+        let t = tables();
+        // A saturated table entry means the exact codebook size is at least
+        // u32::MAX; outside the 32-bit range-decoder domain the same capped
+        // total is used, so no wide recomputation is needed here.
+        let total = table_v(t, n, k);
+        let index = rd.decode_uint(total);
+        unrank_table(t, index, n, k, out);
+        return;
+    }
+    let total = vector_count_wide(n, k).min(u32::MAX as u128) as u32;
+    let index = rd.decode_uint(total) as u128;
     unrank_vector_into(index, n, k, out);
 }
 
@@ -247,19 +251,18 @@ pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
         out[..n].fill(0);
         return;
     }
-    if n > PVQ_MAX_N || k > PVQ_MAX_K || index > u32::MAX as u128 {
+    if n > PVQ_MAX_N || k > PVQ_MAX_K || index >= u32::MAX as u128 {
         let y = unrank_vector_fallback(index, n, k);
         out[..n].copy_from_slice(&y);
         return;
     }
     let t = tables();
-    if table_v(t, n, k) == u32::MAX {
-        let y = unrank_vector_fallback(index, n, k);
-        out[..n].copy_from_slice(&y);
-        return;
-    }
-    let mut index = index as u32;
+    unrank_table(t, index as u32, n, k, out);
+}
+
+fn unrank_table(t: &PvqTables, mut index: u32, n: usize, k: usize, out: &mut [i32]) {
     let stride = PVQ_MAX_K + 1;
+    let u_ptr = t.u.as_ptr();
     let mut remaining = k;
     for pos in 0..n {
         if remaining == 0 {
@@ -280,10 +283,11 @@ pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
             }
         }
         let r = n - 1 - pos;
-        let urow = &t.u[r * stride..(r + 1) * stride];
+        // n <= PVQ_MAX_N and remaining <= k <= PVQ_MAX_K, both checked above.
+        let urow = unsafe { u_ptr.add(r * stride) };
         // U(r, remaining) = (V(r, remaining) + V(r+1, remaining)) / 2,
         // the number of non-negative vectors at this position.
-        let half = urow[remaining];
+        let half = unsafe { *urow.add(remaining) };
         let negative = index >= half;
         if negative {
             index -= half;
@@ -292,12 +296,12 @@ pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
         let max_kk = remaining - first_m;
         let (chosen, chosen_below) = if r == 0 {
             (remaining, 0u32)
-        } else if index < urow[max_kk] {
+        } else if index < unsafe { *urow.add(max_kk) } {
             // For positive integers, remaining / (r + 1) <= 4 is exactly
             // remaining < 5 * (r + 1). The bounded table path cannot overflow.
             let kk = if remaining < 5 * (r + 1) {
                 let mut kk = max_kk;
-                while kk > 0 && index < urow[kk - 1] {
+                while kk > 0 && index < unsafe { *urow.add(kk - 1) } {
                     kk -= 1;
                 }
                 kk
@@ -306,7 +310,7 @@ pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
                 let mut hi = max_kk;
                 while lo < hi {
                     let mid = (lo + hi) / 2;
-                    if index < urow[mid] {
+                    if index < unsafe { *urow.add(mid) } {
                         hi = mid;
                     } else {
                         lo = mid + 1;
@@ -314,7 +318,11 @@ pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
                 }
                 lo
             };
-            let below = if kk == 0 { 0 } else { urow[kk - 1] };
+            let below = if kk == 0 {
+                0
+            } else {
+                unsafe { *urow.add(kk - 1) }
+            };
             (remaining - kk, below)
         } else {
             // Corrupt index: keep the previous deterministic fallback.
@@ -377,6 +385,49 @@ pub fn normalize_and_spread(y: &[i32], gain: f32, blocks: usize, spread: usize, 
     normalize_and_spread_with_k(y, gain, blocks, spread, k, out);
 }
 
+#[inline]
+fn pvq_spread_trig(n: usize, k: usize, spread: usize) -> (f32, f32) {
+    const MAX_K: usize = 88;
+    let factor = match spread {
+        1 => 15.0,
+        2 => 10.0,
+        3 => 5.0,
+        _ => return (1.0, 0.0),
+    };
+    if n <= PVQ_MAX_N && k < MAX_K {
+        static TABLE: OnceLock<Box<[[f32; 2]]>> = OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            let mut table = vec![[0.0f32; 2]; 3 * (PVQ_MAX_N + 1) * MAX_K];
+            for sp in 1..=3usize {
+                let factor = match sp {
+                    1 => 15.0,
+                    2 => 10.0,
+                    _ => 5.0,
+                };
+                for n in 1..=PVQ_MAX_N {
+                    let nf = n as f32;
+                    for k in 0..MAX_K {
+                        if 2 * k >= n {
+                            break;
+                        }
+                        let g = nf / (nf + factor * k as f32);
+                        let angle = std::f32::consts::FRAC_PI_4 * g * g;
+                        let slot = ((sp - 1) * (PVQ_MAX_N + 1) + n) * MAX_K + k;
+                        table[slot] = [angle.cos(), angle.sin()];
+                    }
+                }
+            }
+            table.into_boxed_slice()
+        });
+        let slot = ((spread - 1) * (PVQ_MAX_N + 1) + n) * MAX_K + k;
+        let entry = table[slot];
+        return (entry[0], entry[1]);
+    }
+    let g = n as f32 / (n as f32 + factor * k as f32);
+    let angle = std::f32::consts::FRAC_PI_4 * g * g;
+    (angle.cos(), angle.sin())
+}
+
 pub fn normalize_and_spread_with_k(
     y: &[i32],
     gain: f32,
@@ -405,16 +456,7 @@ pub fn normalize_and_spread_with_k(
     if spread == 0 || 2 * k >= n {
         return;
     }
-    let factor = match spread {
-        1 => 15.0,
-        2 => 10.0,
-        3 => 5.0,
-        _ => return,
-    };
-    let g = n as f32 / (n as f32 + factor * k as f32);
-    let angle = std::f32::consts::FRAC_PI_4 * g * g;
-    let c = angle.cos();
-    let s = angle.sin();
+    let (c, s) = pvq_spread_trig(n, k, spread);
     let runs = blocks.min(n);
     let run_len = n / runs;
     if run_len == 0 {
@@ -522,4 +564,30 @@ fn window_sq_cached() -> &'static [f32; 120] {
 #[inline]
 pub(crate) fn window_sq_ref() -> &'static [f32; 120] {
     window_sq_cached()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_table_unrank_matches_fallback() {
+        let mut state = 0x12345678u32;
+        for &(n, k) in &[(120usize, 5usize), (100, 6), (176, 5)] {
+            assert_eq!(table_v(tables(), n, k), u32::MAX);
+            for _ in 0..4 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let index = (state & 0x7fff_ffff) as u128;
+                let mut got = vec![0i32; n];
+                unrank_vector_into(index, n, k, &mut got);
+                assert_eq!(
+                    got,
+                    unrank_vector_fallback(index, n, k),
+                    "n={n} k={k} index={index}"
+                );
+            }
+        }
+    }
 }

@@ -104,14 +104,28 @@ impl Resampler {
             buf.clear();
             buf.reserve(input.len());
             let d = self.delay;
-            for &x in input {
-                let v = self.delay_line[self.delay_pos];
-                self.delay_line[self.delay_pos] = x;
-                self.delay_pos += 1;
-                if self.delay_pos == d {
-                    self.delay_pos = 0;
+            if input.len() >= d {
+                buf.extend_from_slice(&self.delay_line[self.delay_pos..]);
+                buf.extend_from_slice(&self.delay_line[..self.delay_pos]);
+                buf.extend_from_slice(&input[..input.len() - d]);
+                self.delay_line.copy_from_slice(&input[input.len() - d..]);
+                self.delay_pos = 0;
+            } else {
+                let out_ptr = buf.as_mut_ptr();
+                for (idx, &x) in input.iter().enumerate() {
+                    let v = self.delay_line[self.delay_pos];
+                    self.delay_line[self.delay_pos] = x;
+                    self.delay_pos += 1;
+                    if self.delay_pos == d {
+                        self.delay_pos = 0;
+                    }
+                    unsafe {
+                        out_ptr.add(idx).write(v);
+                    }
                 }
-                buf.push(v);
+                unsafe {
+                    buf.set_len(input.len());
+                }
             }
             Some(buf)
         };
@@ -146,16 +160,32 @@ impl Resampler {
         if fo == 2 * fs {
             let out = &mut self.out_buf;
             out.reserve(2 * delayed.len());
-            for &x in delayed {
-                Self::double_sample_i32(&mut self.up_state, x, out);
+            let out_ptr = out.as_mut_ptr();
+            for (idx, &x) in delayed.iter().enumerate() {
+                let pair = Self::double_sample_i32(&mut self.up_state, x);
+                unsafe {
+                    out_ptr.add(2 * idx).write(pair[0]);
+                    out_ptr.add(2 * idx + 1).write(pair[1]);
+                }
+            }
+            unsafe {
+                out.set_len(2 * delayed.len());
             }
             return;
         }
         if fo > fs {
             let base = self.h_hist.len();
             self.h_hist.reserve(2 * delayed.len());
-            for &x in delayed {
-                Self::double_sample_i16(&mut self.up_state, x, &mut self.h_hist);
+            let h_ptr = self.h_hist.as_mut_ptr();
+            for (idx, &x) in delayed.iter().enumerate() {
+                let pair = Self::double_sample_i16(&mut self.up_state, x);
+                unsafe {
+                    h_ptr.add(base + 2 * idx).write(pair[0]);
+                    h_ptr.add(base + 2 * idx + 1).write(pair[1]);
+                }
+            }
+            unsafe {
+                self.h_hist.set_len(base + 2 * delayed.len());
             }
             let fo_usize = fo as usize;
             let n_out = delayed.len() * fo_usize / fs as usize;
@@ -203,49 +233,77 @@ impl Resampler {
         let e = shape.width();
         let q = shape.rows();
         let base = self.y_hist.len();
-        for &x in delayed {
+        self.y_hist.reserve(delayed.len());
+        let y_ptr = self.y_hist.as_mut_ptr();
+        for (idx, &x) in delayed.iter().enumerate() {
             let y = self.down_state[0].wrapping_add(x << 8);
             let z = y.wrapping_shl(2);
             let old_m1 = self.down_state[1];
             self.down_state[0] = old_m1.wrapping_add(mul16(z, recursive[0]));
             self.down_state[1] = mul16(z, recursive[1]);
-            self.y_hist.push(y);
+            unsafe {
+                y_ptr.add(base + idx).write(y);
+            }
+        }
+        unsafe {
+            self.y_hist.set_len(base + delayed.len());
         }
         let fo_usize = fo as usize;
         let fs_usize = fs as usize;
         let n_out = delayed.len() * fo_usize / fs_usize;
         let out = &mut self.out_buf;
         out.reserve(n_out);
+        let out_ptr = out.as_mut_ptr();
         let mut j = 0usize;
         let mut rem = 0usize;
         let y_hist = &self.y_hist;
-        for _ in 0..n_out {
-            let f = q * rem / fo_usize;
-            let mut v = 0i32;
-            if q == 1 {
-                let row = shape.row(0);
+        if q == 1 {
+            let row = shape.row(0);
+            for idx in 0..n_out {
+                let mut v = 0i32;
                 for k in 0..e {
                     let a = base + j - 2 * e + k;
                     let b = base + j - 1 - k;
                     let sum = y_hist[a].wrapping_add(y_hist[b]);
                     v = v.wrapping_add(mul16(sum, row[k]));
                 }
-            } else {
+                unsafe {
+                    out_ptr.add(idx).write(lim16(rnd(v, 6)));
+                }
+                rem += fs_usize;
+                while rem >= fo_usize {
+                    rem -= fo_usize;
+                    j += 1;
+                }
+            }
+        } else {
+            let mut phase = [0usize; 16];
+            for (i, slot) in phase.iter_mut().enumerate().take(fo_usize) {
+                *slot = q * i / fo_usize;
+            }
+            for idx in 0..n_out {
+                let f = phase[rem];
                 let row_f = shape.row(f);
                 let row_inv = shape.row(q - 1 - f);
+                let mut v = 0i32;
                 for k in 0..e {
                     let a = base + j - 2 * e + k;
                     let b = base + j - 1 - k;
                     v = v.wrapping_add(mul16(y_hist[a], row_f[k]));
                     v = v.wrapping_add(mul16(y_hist[b], row_inv[k]));
                 }
+                unsafe {
+                    out_ptr.add(idx).write(lim16(rnd(v, 6)));
+                }
+                rem += fs_usize;
+                while rem >= fo_usize {
+                    rem -= fo_usize;
+                    j += 1;
+                }
             }
-            out.push(lim16(rnd(v, 6)));
-            rem += fs_usize;
-            while rem >= fo_usize {
-                rem -= fo_usize;
-                j += 1;
-            }
+        }
+        unsafe {
+            out.set_len(n_out);
         }
         // Keep only the 2*E samples needed by the next frame's filter.
         let keep = 2 * e;
@@ -257,7 +315,8 @@ impl Resampler {
     }
 
     #[inline]
-    fn double_sample_i32(up_state: &mut [[i32; 3]; 2], x: i32, h: &mut Vec<i32>) {
+    fn double_sample_i32(up_state: &mut [[i32; 3]; 2], x: i32) -> [i32; 2] {
+        let mut out = [0i32; 2];
         for g in 0..2 {
             let mut y = x << 10;
             for j in 0..3 {
@@ -267,12 +326,14 @@ impl Resampler {
                 y = up_state[g][j].wrapping_add(xx);
                 up_state[g][j] = old_y.wrapping_add(xx);
             }
-            h.push(lim16(rnd(y, 10)));
+            out[g] = lim16(rnd(y, 10));
         }
+        out
     }
 
     #[inline]
-    fn double_sample_i16(up_state: &mut [[i32; 3]; 2], x: i32, h: &mut Vec<i16>) {
+    fn double_sample_i16(up_state: &mut [[i32; 3]; 2], x: i32) -> [i16; 2] {
+        let mut out = [0i16; 2];
         for g in 0..2 {
             let mut y = x << 10;
             for j in 0..3 {
@@ -282,8 +343,9 @@ impl Resampler {
                 y = up_state[g][j].wrapping_add(xx);
                 up_state[g][j] = old_y.wrapping_add(xx);
             }
-            h.push(lim16(rnd(y, 10)) as i16);
+            out[g] = lim16(rnd(y, 10)) as i16;
         }
+        out
     }
 }
 

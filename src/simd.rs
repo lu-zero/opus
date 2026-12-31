@@ -110,17 +110,24 @@ pub fn silk_lpc_dot(z: &[i32], a: &[i32], seed: i32) -> i32 {
     #[cfg(target_arch = "riscv64")]
     {
         if rvv_available() && z.len() == a.len() {
-            let mut sum: i64 = 0;
-            unsafe {
-                av_opus_rvv_lpc_dot(z.as_ptr(), a.as_ptr(), z.len(), &mut sum);
-            }
-            return seed.wrapping_add(sum as i32);
+            return silk_lpc_dot_rvv_ready(z, a, seed);
         }
     }
     // On POWER9 the VSX kernel is bit-exact but slower than this short
     // scalar loop for the supported LPC orders (10 and 16), so production
     // dispatch stays scalar there; the kernel remains available and tested.
     silk_lpc_dot_scalar(z, a, seed)
+}
+
+/// RVV LPC dot product for callers that have already checked `rvv_available()`.
+#[cfg(target_arch = "riscv64")]
+#[inline]
+pub fn silk_lpc_dot_rvv_ready(z: &[i32], a: &[i32], seed: i32) -> i32 {
+    let mut sum: i64 = 0;
+    unsafe {
+        av_opus_rvv_lpc_dot(z.as_ptr(), a.as_ptr(), z.len(), &mut sum);
+    }
+    seed.wrapping_add(sum as i32)
 }
 
 /// Scalar reference for SILK's fractional upsampler FIR stage.
@@ -758,6 +765,7 @@ pub fn pvq_scale_scalar(input: &[i32], scale: f32, out: &mut [f32]) {
 
 /// Scale a PVQ integer vector to floating point, using NEON/RVV when
 /// available.
+#[inline]
 pub fn pvq_scale(input: &[i32], scale: f32, out: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     {
@@ -804,6 +812,7 @@ pub fn pvq_scale(input: &[i32], scale: f32, out: &mut [f32]) {
 /// `step(i)` updates `x[i]` and `x[i + stride]` using the old values.  The
 /// forward pass visits `i` from 0 to `len - stride - 1`; the backward pass
 /// visits `i` from `len - 2*stride - 1` down to 0.
+#[inline]
 pub fn pvq_rotate_pass_scalar(x: &mut [f32], stride: usize, a: f32, b: f32) {
     let r = x.len();
     if stride == 0 || stride >= r {
@@ -862,6 +871,7 @@ pub fn pvq_rotate_pass_scalar(x: &mut [f32], stride: usize, a: f32, b: f32) {
 }
 
 /// One PVQ spreading-rotation pass, using NEON/RVV when available.
+#[inline]
 pub fn pvq_rotate_pass(x: &mut [f32], stride: usize, a: f32, b: f32) {
     #[cfg(target_arch = "aarch64")]
     {
@@ -2110,6 +2120,83 @@ av_opus_rvv_silk_upsample_fir:
     li t0, 16384
     li t1, 32767
     li t4, -32768
+.Lav_opus_rvv_silk_fast_pair_check:
+    li t5, 2
+    blt a4, t5, .Lav_opus_rvv_silk_fast_single_check
+.Lav_opus_rvv_silk_fast_pair:
+    vsetivli t3, 8, e32, m1, ta, ma
+    add t5, a2, s0
+    lbu t5, 0(t5)
+    slli t6, t5, 4
+    add t6, a1, t6
+    slli t5, s1, 1
+    add t5, a0, t5
+    vle16.v v0, (t5)
+    vle16.v v1, (t6)
+    vsext.vf2 v2, v0
+    vsext.vf2 v3, v1
+    vwmul.vv v4, v2, v3
+    add s0, s0, a6
+.Lav_opus_rvv_silk_fast_pair_rem1:
+    blt s0, a5, .Lav_opus_rvv_silk_fast_pair_second
+    sub s0, s0, a5
+    addi s1, s1, 1
+    j .Lav_opus_rvv_silk_fast_pair_rem1
+.Lav_opus_rvv_silk_fast_pair_second:
+    add t5, a2, s0
+    lbu t5, 0(t5)
+    slli t6, t5, 4
+    add t6, a1, t6
+    slli t5, s1, 1
+    add t5, a0, t5
+    vle16.v v0, (t5)
+    vle16.v v1, (t6)
+    vsext.vf2 v2, v0
+    vsext.vf2 v3, v1
+    vwmul.vv v8, v2, v3
+    add s0, s0, a6
+.Lav_opus_rvv_silk_fast_pair_rem2:
+    blt s0, a5, .Lav_opus_rvv_silk_fast_pair_reduce
+    sub s0, s0, a5
+    addi s1, s1, 1
+    j .Lav_opus_rvv_silk_fast_pair_rem2
+.Lav_opus_rvv_silk_fast_pair_reduce:
+    vsetivli zero, 8, e64, m2, ta, ma
+    vredsum.vs v6, v4, v30
+    vredsum.vs v10, v8, v30
+    vmv.x.s t2, v6
+    vmv.x.s t3, v10
+    add t2, t2, t0
+    add t3, t3, t0
+    srai t2, t2, 15
+    srai t3, t3, 15
+    bgt t2, t1, .Lav_opus_rvv_silk_fast_pair_hi1
+    blt t2, t4, .Lav_opus_rvv_silk_fast_pair_lo1
+.Lav_opus_rvv_silk_fast_pair_store1:
+    bgt t3, t1, .Lav_opus_rvv_silk_fast_pair_hi2
+    blt t3, t4, .Lav_opus_rvv_silk_fast_pair_lo2
+.Lav_opus_rvv_silk_fast_pair_store2:
+    sw t2, 0(a3)
+    sw t3, 4(a3)
+    addi a3, a3, 8
+    addi a4, a4, -2
+    bnez a4, .Lav_opus_rvv_silk_fast_pair_check
+    j .Lav_opus_rvv_silk_done
+.Lav_opus_rvv_silk_fast_pair_hi1:
+    mv t2, t1
+    j .Lav_opus_rvv_silk_fast_pair_store1
+.Lav_opus_rvv_silk_fast_pair_lo1:
+    mv t2, t4
+    j .Lav_opus_rvv_silk_fast_pair_store1
+.Lav_opus_rvv_silk_fast_pair_hi2:
+    mv t3, t1
+    j .Lav_opus_rvv_silk_fast_pair_store2
+.Lav_opus_rvv_silk_fast_pair_lo2:
+    mv t3, t4
+    j .Lav_opus_rvv_silk_fast_pair_store2
+
+.Lav_opus_rvv_silk_fast_single_check:
+    beqz a4, .Lav_opus_rvv_silk_done
 .Lav_opus_rvv_silk_fast_output:
     add t5, a2, s0
     lbu t5, 0(t5)
@@ -2149,7 +2236,6 @@ av_opus_rvv_silk_upsample_fir:
 .Lav_opus_rvv_silk_fast_lo:
     mv t2, t4
     j .Lav_opus_rvv_silk_fast_store
-
 .Lav_opus_rvv_silk_slow_setup:
     mv t1, t2
     beqz a4, .Lav_opus_rvv_silk_done

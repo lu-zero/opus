@@ -156,14 +156,24 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         let mut blk = (n / blocks.max(1)) << up;
         let needs_fold_mutation =
             folding.is_some() && (up > 0 || work_blocks > 1 || (tf_change < 0 && blk % 2 == 0));
-        let mut work_fold = if needs_fold_mutation {
-            folding.map(|x| x.to_vec())
-        } else {
-            None
-        };
+        let mut work_fold = std::mem::MaybeUninit::<[f32; PVQ_MAX_N]>::uninit();
+        if needs_fold_mutation {
+            if let Some(x) = folding {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        x.as_ptr(),
+                        work_fold.as_mut_ptr() as *mut f32,
+                        n,
+                    );
+                }
+            }
+        }
 
         for k in 0..up {
-            if let Some(x) = work_fold.as_mut() {
+            if needs_fold_mutation {
+                let x = unsafe {
+                    std::slice::from_raw_parts_mut(work_fold.as_mut_ptr() as *mut f32, n)
+                };
                 haar(x, n >> k, 1 << k);
             }
             work_fill = merge_fill_pairs(work_fill);
@@ -171,7 +181,10 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         let mut tf = tf_change;
         let mut down = 0usize;
         while tf < 0 && blk % 2 == 0 {
-            if let Some(x) = work_fold.as_mut() {
+            if needs_fold_mutation {
+                let x = unsafe {
+                    std::slice::from_raw_parts_mut(work_fold.as_mut_ptr() as *mut f32, n)
+                };
                 haar(x, blk, work_blocks);
             }
             work_fill |= work_fill << work_blocks;
@@ -180,12 +193,17 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             tf += 1;
             down += 1;
         }
-        if work_blocks > 1 {
-            if let Some(x) = work_fold.as_mut() {
-                reorder(x, work_blocks << up, blk >> up, original_blocks == 1, true);
-            }
+        if work_blocks > 1 && needs_fold_mutation {
+            let x =
+                unsafe { std::slice::from_raw_parts_mut(work_fold.as_mut_ptr() as *mut f32, n) };
+            reorder(x, work_blocks << up, blk >> up, original_blocks == 1, true);
         }
 
+        let fold_arg = if needs_fold_mutation {
+            Some(unsafe { std::slice::from_raw_parts(work_fold.as_ptr() as *const f32, n) })
+        } else {
+            folding
+        };
         let mut mask = self.decode_partitions(
             band,
             n,
@@ -195,7 +213,7 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             self.lm as i32,
             gain,
             work_fill,
-            work_fold.as_deref().or(folding),
+            fold_arg,
             out,
             remaining,
         );
@@ -688,16 +706,13 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         }
         let used = self.rd.tell_frac() as i32 - before;
         *budget -= used;
-        let (im, is, delta) = if itheta == 0 {
-            (32767, 0, -16384)
+        let delta = if itheta == 0 {
+            -16384
         } else if itheta == 16384 {
-            (0, 32767, 16384)
+            16384
         } else {
-            let im = integer_cosine(itheta);
-            let is = integer_cosine(16384 - itheta);
-            let t = integer_log_ratio(is, im);
-            let delta = super::pvq::mulr((n as i32 - 1) * 128, t);
-            (im, is, delta)
+            let t = theta_delta_table()[itheta as usize];
+            super::pvq::mulr((n as i32 - 1) * 128, t)
         };
         if itheta == 0 {
             fill &= if blocks >= 32 {
@@ -709,7 +724,6 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             fill >>= blocks;
         }
         let (mid, side) = angle_gains(theta30);
-        let _ = (im, is);
         Angle {
             itheta,
             inv,
@@ -946,6 +960,20 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
     }
 }
 
+fn theta_delta_table() -> &'static [i32] {
+    static TABLE: OnceLock<Box<[i32]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = vec![0i32; 16385];
+        // qn is at most 256, so the reachable angles are 64..=16320.
+        for itheta in 64..=16320usize {
+            let im = integer_cosine(itheta as i32);
+            let is = integer_cosine(16384 - itheta as i32);
+            table[itheta] = integer_log_ratio(is, im);
+        }
+        table.into_boxed_slice()
+    })
+}
+
 #[derive(Clone, Copy)]
 enum CostList {
     Normal(&'static [u8]),
@@ -1105,23 +1133,42 @@ fn interleave_order(stride: usize, s: usize) -> usize {
 }
 
 fn reorder(x: &mut [f32], stride: usize, run: usize, special_order: bool, forward: bool) {
-    if stride == 0 || run == 0 || stride * run != x.len() {
+    if stride == 0 || run == 0 || stride * run != x.len() || x.len() > PVQ_MAX_N {
         return;
     }
     let mut old = [0.0f32; PVQ_MAX_N];
     let len = x.len().min(PVQ_MAX_N);
     old[..len].copy_from_slice(&x[..len]);
-    for s in 0..stride {
-        let order_s = if special_order {
-            interleave_order(stride, s)
-        } else {
-            s
-        };
-        for j in 0..run {
-            if forward {
-                x[order_s * run + j] = old[j * stride + s];
+    let old_ptr = old.as_ptr();
+    let x_ptr = x.as_mut_ptr();
+    if forward {
+        for s in 0..stride {
+            let order_s = if special_order {
+                interleave_order(stride, s)
             } else {
-                x[j * stride + s] = old[order_s * run + j];
+                s
+            };
+            let src = unsafe { old_ptr.add(s) };
+            let dst = unsafe { x_ptr.add(order_s * run) };
+            for j in 0..run {
+                unsafe {
+                    *dst.add(j) = *src.add(j * stride);
+                }
+            }
+        }
+    } else {
+        for s in 0..stride {
+            let order_s = if special_order {
+                interleave_order(stride, s)
+            } else {
+                s
+            };
+            let src = unsafe { old_ptr.add(order_s * run) };
+            let dst = unsafe { x_ptr.add(s) };
+            for j in 0..run {
+                unsafe {
+                    *dst.add(j * stride) = *src.add(j);
+                }
             }
         }
     }

@@ -3,7 +3,7 @@
 use crate::range::RangeDecoder;
 
 use super::filters::{decode_gains, lsf_vector, order_len};
-use super::split::SPLIT_PDF_FULL;
+use super::icdf;
 use super::state::{ChannelState, SignalType};
 use super::tables::*;
 
@@ -53,11 +53,11 @@ impl FrameParams {
         // The active table has two entries for each signal type.  Inactive
         // frames use the two-entry inactive table instead.
         let t = if active {
-            rd.decode_symbol_256(&FRAME_TYPE_ACTIVE_PDF) as u32 + 2
+            rd.decode_symbol_256_icdf(&icdf::FRAME_TYPE_ACTIVE_ICDF) as u32 + 2
         } else {
             // An inactive activity bit selects the inactive table.  The type
             // itself is still read for every frame.
-            rd.decode_symbol_256(&FRAME_TYPE_INACTIVE_PDF) as u32
+            rd.decode_symbol_256_icdf(&icdf::FRAME_TYPE_INACTIVE_ICDF) as u32
         };
         let signal_type = SignalType::from_t(t);
         let offset_type = (t & 1) as usize;
@@ -66,19 +66,20 @@ impl FrameParams {
 
         let mut coded_gains = [0i32; 4];
         if conditional {
-            coded_gains[0] = rd.decode_symbol_256(&GAIN_DELTA_PDF) as i32;
+            coded_gains[0] = rd.decode_symbol_256_icdf(&icdf::GAIN_DELTA_ICDF) as i32;
         } else {
-            coded_gains[0] = 8 * rd.decode_symbol_256(&GAIN_HIGH_PDF[signal_type.index()]) as i32
-                + rd.decode_symbol_256(&UNIFORM_8_PDF) as i32;
+            coded_gains[0] =
+                8 * rd.decode_symbol_256_icdf(&icdf::GAIN_HIGH_ICDF[signal_type.index()]) as i32
+                    + rd.decode_symbol_256_icdf(&icdf::UNIFORM_8_ICDF) as i32;
         }
         for s in 1..subframes {
-            coded_gains[s] = rd.decode_symbol_256(&GAIN_DELTA_PDF) as i32;
+            coded_gains[s] = rd.decode_symbol_256_icdf(&icdf::GAIN_DELTA_ICDF) as i32;
         }
 
         let lsf_index = if wide {
-            rd.decode_symbol_256(&LSFWIDE_INDEX_PDF[v]) as usize
+            rd.decode_symbol_256_icdf(&icdf::LSFWIDE_INDEX_ICDF[v]) as usize
         } else {
-            rd.decode_symbol_256(&LSFNARROW_INDEX_PDF[v]) as usize
+            rd.decode_symbol_256_icdf(&icdf::LSFNARROW_INDEX_ICDF[v]) as usize
         };
         let mut residuals = [0i32; 16];
         for k in 0..d {
@@ -87,21 +88,21 @@ impl FrameParams {
             } else {
                 LSFNARROW_RESIDUAL_SELECT[lsf_index][k]
             };
-            let residual_pdf = if wide {
-                &LSFWIDE_RESIDUAL_PDF[residual_select]
+            let residual_icdf = if wide {
+                &icdf::LSFWIDE_RESIDUAL_ICDF[residual_select]
             } else {
-                &LSFNARROW_RESIDUAL_PDF[residual_select]
+                &icdf::LSFNARROW_RESIDUAL_ICDF[residual_select]
             };
-            let mut r = rd.decode_symbol_256(residual_pdf) as i32;
+            let mut r = rd.decode_symbol_256_icdf(residual_icdf) as i32;
             if r == 0 {
-                r -= rd.decode_symbol_256(&LSF_EXTENSION_PDF) as i32;
+                r -= rd.decode_symbol_256_icdf(&icdf::LSF_EXTENSION_ICDF) as i32;
             } else if r == 8 {
-                r += rd.decode_symbol_256(&LSF_EXTENSION_PDF) as i32;
+                r += rd.decode_symbol_256_icdf(&icdf::LSF_EXTENSION_ICDF) as i32;
             }
             residuals[k] = r - 4;
         }
         let lsf_interpolation = if subframes == 4 {
-            rd.decode_symbol_256(&LSF_INTERPOLATION_PDF) as usize
+            rd.decode_symbol_256_icdf(&icdf::LSF_INTERPOLATION_ICDF) as usize
         } else {
             4
         };
@@ -114,7 +115,7 @@ impl FrameParams {
         let mut ltp_scale = 0i32;
         if voiced {
             if conditional && channel.last_coded_signal.voiced() {
-                let delta = rd.decode_symbol_256(&LAG_DELTA_PDF) as i32;
+                let delta = rd.decode_symbol_256_icdf(&icdf::LAG_DELTA_ICDF) as i32;
                 if delta != 0 {
                     lag_index = channel
                         .last_coded_lag_index
@@ -130,12 +131,12 @@ impl FrameParams {
             for s in 0..subframes {
                 contour[s] = contour_table[s];
             }
-            ltp_class = rd.decode_symbol_256(&LTP_CLASS_PDF) as usize;
+            ltp_class = rd.decode_symbol_256_icdf(&icdf::LTP_CLASS_ICDF) as usize;
             for s in 0..subframes {
                 let index = match ltp_class {
-                    0 => rd.decode_symbol_256(&LTP_INDEX_PDF_0) as usize,
-                    1 => rd.decode_symbol_256(&LTP_INDEX_PDF_1) as usize,
-                    _ => rd.decode_symbol_256(&LTP_INDEX_PDF_2) as usize,
+                    0 => rd.decode_symbol_256_icdf(&icdf::LTP_INDEX_ICDF_0) as usize,
+                    1 => rd.decode_symbol_256_icdf(&icdf::LTP_INDEX_ICDF_1) as usize,
+                    _ => rd.decode_symbol_256_icdf(&icdf::LTP_INDEX_ICDF_2) as usize,
                 };
                 ltp_indices[s] = index;
                 let row = match ltp_class {
@@ -148,14 +149,14 @@ impl FrameParams {
                 }
             }
             if !conditional && !no_ltp_scale {
-                let scale_index = rd.decode_symbol_256(&LTP_SCALE_PDF) as usize;
+                let scale_index = rd.decode_symbol_256_icdf(&icdf::LTP_SCALE_ICDF) as usize;
                 ltp_scale = LTP_SCALE[scale_index];
             } else {
                 // A zero scale selector is index zero, not numeric zero.
                 ltp_scale = LTP_SCALE[0];
             }
         }
-        let seed = rd.decode_symbol_256(&UNIFORM_4_PDF) as i32;
+        let seed = rd.decode_symbol_256_icdf(&icdf::UNIFORM_4_ICDF) as i32;
         let mut q = [0i32; 320];
         read_excitation(rd, t, n, signal_type, &mut q);
 
@@ -220,11 +221,11 @@ impl FrameParams {
 }
 
 fn read_lag(rd: &mut RangeDecoder, fs_khz: u32) -> i32 {
-    let high = rd.decode_symbol_256(&LAG_HIGH_PDF) as i32;
+    let high = rd.decode_symbol_256_icdf(&icdf::LAG_HIGH_ICDF) as i32;
     let low = match fs_khz {
-        8 => rd.decode_symbol_256(&UNIFORM_4_PDF),
-        12 => rd.decode_symbol_256(&UNIFORM_6_PDF),
-        _ => rd.decode_symbol_256(&UNIFORM_8_PDF),
+        8 => rd.decode_symbol_256_icdf(&icdf::UNIFORM_4_ICDF),
+        12 => rd.decode_symbol_256_icdf(&icdf::UNIFORM_6_ICDF),
+        _ => rd.decode_symbol_256_icdf(&icdf::UNIFORM_8_ICDF),
     };
     high * (fs_khz as i32 / 2) + low as i32
 }
@@ -232,19 +233,19 @@ fn read_lag(rd: &mut RangeDecoder, fs_khz: u32) -> i32 {
 fn read_contour(rd: &mut RangeDecoder, fs_khz: u32, subframes: usize) -> &'static [i32] {
     match (fs_khz, subframes) {
         (8, 2) => {
-            let i = rd.decode_symbol_256(&CONTOUR_NB_10_PDF) as usize;
+            let i = rd.decode_symbol_256_icdf(&icdf::CONTOUR_NB_10_ICDF) as usize;
             &CONTOUR_NB_10[i]
         }
         (8, _) => {
-            let i = rd.decode_symbol_256(&CONTOUR_NB_20_PDF) as usize;
+            let i = rd.decode_symbol_256_icdf(&icdf::CONTOUR_NB_20_ICDF) as usize;
             &CONTOUR_NB_20[i]
         }
         (_, 2) => {
-            let i = rd.decode_symbol_256(&CONTOUR_WIDE_10_PDF) as usize;
+            let i = rd.decode_symbol_256_icdf(&icdf::CONTOUR_WIDE_10_ICDF) as usize;
             &CONTOUR_WIDE_10[i]
         }
         _ => {
-            let i = rd.decode_symbol_256(&CONTOUR_WIDE_20_PDF) as usize;
+            let i = rd.decode_symbol_256_icdf(&icdf::CONTOUR_WIDE_20_ICDF) as usize;
             &CONTOUR_WIDE_20[i]
         }
     }
@@ -270,19 +271,20 @@ fn read_excitation_indexed(
     out: &mut [i32; 320],
 ) {
     let blocks = (n + 15) / 16;
-    let rate_level =
-        rd.decode_symbol_256(&RATE_LEVEL_PDF[if signal_type.voiced() { 1 } else { 0 }]) as usize;
+    let rate_level = rd
+        .decode_symbol_256_icdf(&icdf::RATE_LEVEL_ICDF[if signal_type.voiced() { 1 } else { 0 }])
+        as usize;
     let mut counts = [0usize; 20];
     let mut extra = [0u32; 20];
     for b in 0..blocks {
-        let mut c = rd.decode_symbol_256(&PULSE_COUNT_PDF[rate_level]) as usize;
+        let mut c = rd.decode_symbol_256_icdf(&icdf::PULSE_COUNT_ICDF[rate_level]) as usize;
         let mut e = 0u32;
         while c == 17 {
             e += 1;
             c = if e >= 10 {
-                rd.decode_symbol_256(&PULSE_COUNT_PDF[10]) as usize
+                rd.decode_symbol_256_icdf(&icdf::PULSE_COUNT_ICDF[10]) as usize
             } else {
-                rd.decode_symbol_256(&PULSE_COUNT_PDF[9]) as usize
+                rd.decode_symbol_256_icdf(&icdf::PULSE_COUNT_ICDF[9]) as usize
             };
         }
         counts[b] = c;
@@ -299,19 +301,20 @@ fn read_excitation_indexed(
         for j in 0..16 {
             let mut value = out[b * 16 + j];
             for _ in 0..extra[b] {
-                value = 2 * value + rd.decode_symbol_256(&LSB_PDF) as i32;
+                value = 2 * value + rd.decode_symbol_256_icdf2(icdf::LSB_ICDF[0]) as i32;
             }
             out[b * 16 + j] = value;
         }
     }
     for b in 0..blocks {
         let c = counts[b].min(6);
+        let sign_icdf = icdf::SIGN_ICDF[t as usize][c][0];
         for j in 0..16 {
             let at = b * 16 + j;
-            if out[at] > 0 {
-                let sign = rd.decode_symbol_256(&SIGN_PDF[t as usize][c]);
-                if sign == 0 {
-                    out[at] = -out[at];
+            let value = out[at];
+            if value > 0 {
+                if rd.decode_symbol_256_icdf2(sign_icdf) == 0 {
+                    out[at] = -value;
                 }
             }
         }
@@ -326,12 +329,14 @@ fn split_block(
     len: usize,
     out: &mut [i32],
 ) {
-    let mut stack = [(0usize, 0usize, 0usize, 0usize); 32];
+    // Length 16 has depth 4, so at most 5 pending nodes are ever live.
+    let mut stack = [std::mem::MaybeUninit::<(usize, usize, usize, usize)>::uninit(); 8];
+    stack[0].write((pulses, depth, offset, len));
     let mut sp = 1usize;
-    stack[0] = (pulses, depth, offset, len);
+    let icdf = icdf::split_icdf();
     while sp > 0 {
         sp -= 1;
-        let (p, dep, off, l) = stack[sp];
+        let (p, dep, off, l) = unsafe { stack[sp].assume_init() };
         if l == 1 {
             out[off] = p as i32;
             continue;
@@ -339,15 +344,16 @@ fn split_block(
         if p == 0 {
             continue;
         }
-        let left = rd.decode_symbol_256(SPLIT_PDF_FULL[dep][p - 1]) as usize;
+        let row = &icdf.rows[dep][p - 1][..icdf.lens[dep][p - 1] as usize];
+        let left = rd.decode_symbol_256_icdf(row) as usize;
         let right = p - left;
         let half = l / 2;
         if right != 0 {
-            stack[sp] = (right, dep + 1, off + half, half);
+            stack[sp].write((right, dep + 1, off + half, half));
             sp += 1;
         }
         if left != 0 {
-            stack[sp] = (left, dep + 1, off, half);
+            stack[sp].write((left, dep + 1, off, half));
             sp += 1;
         }
     }

@@ -5,6 +5,7 @@
 
 mod arith;
 mod filters;
+mod icdf;
 mod params;
 mod plc;
 mod resample;
@@ -554,9 +555,9 @@ fn read_lbrr_flags(rd: &mut RangeDecoder, frames: usize, enabled: bool) -> Vec<b
         return vec![true];
     }
     let flags = if frames == 2 {
-        rd.decode_symbol_256(&LBRR_FLAGS_2_PDF) + 1
+        rd.decode_symbol_256_icdf(&icdf::LBRR_FLAGS_2_ICDF) + 1
     } else {
-        rd.decode_symbol_256(&LBRR_FLAGS_3_PDF) + 1
+        rd.decode_symbol_256_icdf(&icdf::LBRR_FLAGS_3_ICDF) + 1
     };
     (0..frames).map(|i| flags & (1 << i) != 0).collect()
 }
@@ -606,11 +607,11 @@ fn read_redundant(
 }
 
 fn read_stereo_weights(rd: &mut RangeDecoder) -> [i32; 2] {
-    let n = rd.decode_symbol_256(&STEREO_JOINT_PDF) as usize;
-    let a0 = rd.decode_symbol_256(&UNIFORM_3_PDF) as usize;
-    let b0 = rd.decode_symbol_256(&UNIFORM_5_PDF) as usize;
-    let a1 = rd.decode_symbol_256(&UNIFORM_3_PDF) as usize;
-    let b1 = rd.decode_symbol_256(&UNIFORM_5_PDF) as usize;
+    let n = rd.decode_symbol_256_icdf(&icdf::STEREO_JOINT_ICDF) as usize;
+    let a0 = rd.decode_symbol_256_icdf(&icdf::UNIFORM_3_ICDF) as usize;
+    let b0 = rd.decode_symbol_256_icdf(&icdf::UNIFORM_5_ICDF) as usize;
+    let a1 = rd.decode_symbol_256_icdf(&icdf::UNIFORM_3_ICDF) as usize;
+    let b1 = rd.decode_symbol_256_icdf(&icdf::UNIFORM_5_ICDF) as usize;
     let i0 = a0 + 3 * (n / 5);
     let i1 = a1 + 3 * (n % 5);
     let v0 = STEREO_WEIGHT[i0].wrapping_add(
@@ -625,7 +626,7 @@ fn read_stereo_weights(rd: &mut RangeDecoder) -> [i32; 2] {
 }
 
 fn read_mid_only(rd: &mut RangeDecoder) -> bool {
-    rd.decode_symbol_256(&MID_ONLY_PDF) != 0
+    rd.decode_symbol_256_icdf(&icdf::MID_ONLY_ICDF) != 0
 }
 
 #[inline]

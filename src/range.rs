@@ -249,6 +249,59 @@ impl<'a> RangeDecoder<'a> {
         0
     }
 
+    /// Fast path of [`RangeDecoder::decode_symbol`] using an 8-bit inverse
+    /// cumulative frequency table whose entries sum to 256.
+    ///
+    /// Entry `k` is `256 - fh[k]`, matching `decode_symbol_256`.
+    #[inline]
+    pub fn decode_symbol_256_icdf(&mut self, icdf: &[u8]) -> u32 {
+        let scale = self.rng >> 8;
+        let len = icdf.len();
+        let mut k = 0usize;
+        let mut prev = 256u32;
+        loop {
+            if k >= len {
+                self.error = true;
+                return 0;
+            }
+            let cur = unsafe { *icdf.get_unchecked(k) } as u32;
+            let threshold = scale.wrapping_mul(cur);
+            if self.val >= threshold {
+                self.val = self.val.wrapping_sub(threshold);
+                if prev == 256 {
+                    self.rng = self.rng.wrapping_sub(threshold);
+                } else {
+                    self.rng = scale.wrapping_mul(prev - cur);
+                }
+                self.normalize();
+                return k as u32;
+            }
+            prev = cur;
+            k += 1;
+        }
+    }
+
+    /// Two-symbol specialization of [`RangeDecoder::decode_symbol_256_icdf`].
+    ///
+    /// `icdf0` is the inverse cumulative entry for the first symbol, i.e.
+    /// the frequency of the second symbol.
+    #[inline]
+    pub fn decode_symbol_256_icdf2(&mut self, icdf0: u8) -> u32 {
+        let scale = self.rng >> 8;
+        let icdf0 = icdf0 as u32;
+        let threshold = scale.wrapping_mul(icdf0);
+        if self.val >= threshold {
+            self.val = self.val.wrapping_sub(threshold);
+            self.rng = self.rng.wrapping_sub(threshold);
+            self.normalize();
+            0
+        } else {
+            self.rng = scale.wrapping_mul(icdf0);
+            self.normalize();
+            1
+        }
+    }
+
     /// Decode a symbol from a list of inverse cumulative frequencies.
     ///
     /// `icdf[k] = ft - fh[k]`, entries non-increasing, last is 0.
@@ -324,6 +377,7 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// Decode a uniform integer in `0..ft` (section 6.2).
+    #[inline]
     pub fn decode_uint(&mut self, ft: u32) -> u32 {
         if ft <= 1 {
             return 0;

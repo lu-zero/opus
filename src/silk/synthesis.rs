@@ -147,23 +147,65 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
         for k in 0..d {
             a_rev[k] = a[d - 1 - k];
         }
+        #[cfg(target_arch = "riscv64")]
+        let use_rvv_lpc = crate::simd::rvv_available();
+        let gain6 = k_gain >> 6;
+        macro_rules! lpc_step {
+            ($d:expr, $seed:expr, $i:expr, $x:expr) => {{
+                let filter_sum = {
+                    #[cfg(target_arch = "riscv64")]
+                    {
+                        if use_rvv_lpc {
+                            crate::simd::silk_lpc_dot_rvv_ready(
+                                &z[$i - $d..$i],
+                                &a_rev[..$d],
+                                $seed,
+                            )
+                        } else {
+                            let mut sum: i32 = $seed;
+                            for k in 0..$d {
+                                sum = sum.wrapping_add(
+                                    ((z[$i - $d + k] as i64 * a_rev[k] as i64) >> 16) as i32,
+                                );
+                            }
+                            sum
+                        }
+                    }
+                    #[cfg(not(target_arch = "riscv64"))]
+                    {
+                        let mut sum: i32 = $seed;
+                        for k in 0..$d {
+                            sum = sum.wrapping_add(
+                                ((z[$i - $d + k] as i64 * a_rev[k] as i64) >> 16) as i32,
+                            );
+                        }
+                        sum
+                    }
+                };
+                let filter_sum = filter_sum.clamp(-(1 << 27), (1 << 27) - 1);
+                z[$i] = lim32($x as i64 + (filter_sum as i64) * 16);
+                channel.history[$i] = lim16(rnd(mul16(z[$i], gain6), 8));
+            }};
+        }
         macro_rules! filter_loop {
             ($d:expr, $seed:expr) => {{
-                for i in start..end {
-                    let mut x = channel.excitation[i - m];
-                    if voiced {
+                if voiced {
+                    for i in start..end {
+                        let mut x = channel.excitation[i - m];
+                        let at = i + 2 - lag;
                         let mut lt = 2i32;
                         for j in 0..5 {
-                            let at = (i as isize - lag as isize + 2 - j as isize) as usize;
-                            lt = lt.wrapping_add(mul16(r[at], b[j]));
+                            lt = lt.wrapping_add(mul16(r[at - j], b[j]));
                         }
                         x = x.wrapping_add(lt.wrapping_shl(1));
                         r[i] = x.wrapping_shl(1);
+                        lpc_step!($d, $seed, i, x);
                     }
-                    let filter_sum = crate::simd::silk_lpc_dot(&z[i - $d..i], &a_rev[..$d], $seed);
-                    let filter_sum = filter_sum.clamp(-(1 << 27), (1 << 27) - 1);
-                    z[i] = lim32(x as i64 + (filter_sum as i64) * 16);
-                    channel.history[i] = lim16(rnd(mul16(z[i], k_gain >> 6), 8));
+                } else {
+                    for i in start..end {
+                        let x = channel.excitation[i - m];
+                        lpc_step!($d, $seed, i, x);
+                    }
                 }
             }};
         }
