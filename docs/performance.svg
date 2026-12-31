@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="av-figure" width="1024" height="1178" viewBox="0 0 720 828" role="img" aria-label="Opus decode speed: av-opus against libopus.">
+<style>
+.av-figure {
+    --ink: #17181a;
+    --muted: #6b6b6b;
+    --accent: #2f8f8f;
+    --green: #3e8e41;
+    --partial: #5f8787;
+    --bad: #c95050;
+    --warn: #c46a6a;
+}
+@media (prefers-color-scheme: dark) {
+    .av-figure {
+        --ink: #e6e6e6;
+        --muted: #a8a8a8;
+        --accent: #7fd1d1;
+        --green: #7fd17f;
+        --partial: #afd0d0;
+        --bad: #ef7f7f;
+        --warn: #e7a0a0;
+    }
+}
+.av-ink { fill: var(--ink); }
+.av-muted { fill: var(--muted); }
+.av-accent { fill: var(--accent); }
+.av-green { fill: var(--green); }
+.av-partial { fill: var(--partial); }
+.av-bad { fill: var(--bad); }
+.av-warn { fill: var(--warn); }
+.av-grid { stroke: var(--muted); stroke-opacity: 0.35; }
+.av-parity { stroke: var(--accent); stroke-opacity: 0.8; stroke-dasharray: 3 3; }
+</style>
+<rect width="720" height="828" fill="none"/>
+<text x="10.00" y="20.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="16" class="av-accent" text-anchor="start" font-weight="600">Opus decode speed: av-opus against libopus</text>
+<text x="10.00" y="40.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start">Realtime factor (higher is better); 12 official test vectors, 320.6 s audio, 48 kHz stereo float, one pinned core.</text>
+<rect x="10" y="52" width="12" height="12" rx="2" class="av-green"/>
+<text x="27.00" y="58.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">av-opus</text>
+<rect x="96" y="52" width="12" height="12" rx="2" class="av-partial"/>
+<text x="113.00" y="58.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">libopus</text>
+<text x="10.00" y="84.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="13" class="av-accent" text-anchor="start" font-weight="600">All 12 vectors, x realtime (median of repeated runs)</text>
+<line x1="244.00" y1="96" x2="244.00" y2="228" class="av-grid" stroke-width="1"/>
+<text x="244.00" y="244.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="middle">10x</text>
+<line x1="351.83" y1="96" x2="351.83" y2="228" class="av-grid" stroke-width="1"/>
+<text x="351.83" y="244.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="middle">30x</text>
+<line x1="470.00" y1="96" x2="470.00" y2="228" class="av-grid" stroke-width="1"/>
+<text x="470.00" y="244.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="middle">100x</text>
+<line x1="577.83" y1="96" x2="577.83" y2="228" class="av-grid" stroke-width="1"/>
+<text x="577.83" y="244.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="middle">300x</text>
+<line x1="696.00" y1="96" x2="696.00" y2="228" class="av-grid" stroke-width="1"/>
+<text x="696.00" y="244.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="middle">1000x</text>
+<text x="236.00" y="113.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">aarch64 Ampere-1a (1.16x)</text>
+<rect x="244" y="96" width="403.55" height="15" rx="2" class="av-green"/>
+<text x="653.55" y="103.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">610x</text>
+<rect x="244" y="115" width="388.91" height="15" rx="2" class="av-partial"/>
+<text x="638.91" y="122.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">526x</text>
+<text x="236.00" y="157.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">POWER9 (VSX) (1.12x)</text>
+<rect x="244" y="140" width="332.21" height="15" rx="2" class="av-green"/>
+<text x="582.21" y="147.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">295x</text>
+<rect x="244" y="159" width="321.32" height="15" rx="2" class="av-partial"/>
+<text x="571.32" y="166.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">264x</text>
+<text x="236.00" y="201.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">SpacemiT K1 (RVV) (1.01x)</text>
+<rect x="244" y="184" width="213.23" height="15" rx="2" class="av-green"/>
+<text x="463.23" y="191.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">87.8x</text>
+<rect x="244" y="203" width="212.33" height="15" rx="2" class="av-partial"/>
+<text x="462.33" y="210.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">87.0x</text>
+<text x="10.00" y="262.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="13" class="av-accent" text-anchor="start" font-weight="600">Per vector on aarch64 (Ampere-1a), x realtime</text>
+<line x1="244.00" y1="274" x2="244.00" y2="802" class="av-grid" stroke-width="1"/>
+<text x="244.00" y="818.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="middle">100x</text>
+<line x1="348.58" y1="274" x2="348.58" y2="802" class="av-grid" stroke-width="1"/>
+<text x="348.58" y="818.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="middle">200x</text>
+<line x1="486.83" y1="274" x2="486.83" y2="802" class="av-grid" stroke-width="1"/>
+<text x="486.83" y="818.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="middle">500x</text>
+<line x1="591.42" y1="274" x2="591.42" y2="802" class="av-grid" stroke-width="1"/>
+<text x="591.42" y="818.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="middle">1000x</text>
+<line x1="696.00" y1="274" x2="696.00" y2="802" class="av-grid" stroke-width="1"/>
+<text x="696.00" y="818.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="middle">2000x</text>
+<text x="236.00" y="291.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv01 (1.14x)</text>
+<rect x="244" y="274" width="207.04" height="15" rx="2" class="av-green"/>
+<text x="457.04" y="281.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">394x</text>
+<rect x="244" y="293" width="187.89" height="15" rx="2" class="av-partial"/>
+<text x="437.89" y="300.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">347x</text>
+<text x="236.00" y="335.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv02 (1.33x)</text>
+<rect x="244" y="318" width="401.40" height="15" rx="2" class="av-green"/>
+<text x="651.40" y="325.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">1430x</text>
+<rect x="244" y="337" width="357.98" height="15" rx="2" class="av-partial"/>
+<text x="607.98" y="344.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">1072x</text>
+<text x="236.00" y="379.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv03 (1.29x)</text>
+<rect x="244" y="362" width="369.41" height="15" rx="2" class="av-green"/>
+<text x="619.41" y="369.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">1157x</text>
+<rect x="244" y="381" width="330.98" height="15" rx="2" class="av-partial"/>
+<text x="580.98" y="388.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">897x</text>
+<text x="236.00" y="423.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv04 (1.27x)</text>
+<rect x="244" y="406" width="352.62" height="15" rx="2" class="av-green"/>
+<text x="602.62" y="413.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">1035x</text>
+<rect x="244" y="425" width="316.20" height="15" rx="2" class="av-partial"/>
+<text x="566.20" y="432.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">813x</text>
+<text x="236.00" y="467.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv05 (1.28x)</text>
+<rect x="244" y="450" width="266.68" height="15" rx="2" class="av-green"/>
+<text x="516.68" y="457.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">586x</text>
+<rect x="244" y="469" width="229.27" height="15" rx="2" class="av-partial"/>
+<text x="479.27" y="476.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">457x</text>
+<text x="236.00" y="511.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv06 (1.29x)</text>
+<rect x="244" y="494" width="252.90" height="15" rx="2" class="av-green"/>
+<text x="502.90" y="501.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">534x</text>
+<rect x="244" y="513" width="214.57" height="15" rx="2" class="av-partial"/>
+<text x="464.57" y="520.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">415x</text>
+<text x="236.00" y="555.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv07 (1.14x)</text>
+<rect x="244" y="538" width="281.07" height="15" rx="2" class="av-green"/>
+<text x="531.07" y="545.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">644x</text>
+<rect x="244" y="557" width="261.41" height="15" rx="2" class="av-partial"/>
+<text x="511.41" y="564.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">566x</text>
+<text x="236.00" y="599.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv08 (0.98x)</text>
+<rect x="244" y="582" width="294.63" height="15" rx="2" class="av-green"/>
+<text x="544.63" y="589.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">705x</text>
+<rect x="244" y="601" width="298.19" height="15" rx="2" class="av-partial"/>
+<text x="548.19" y="608.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">722x</text>
+<text x="236.00" y="643.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv09 (0.96x)</text>
+<rect x="244" y="626" width="205.11" height="15" rx="2" class="av-green"/>
+<text x="455.11" y="633.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">389x</text>
+<rect x="244" y="645" width="211.45" height="15" rx="2" class="av-partial"/>
+<text x="461.45" y="652.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">406x</text>
+<text x="236.00" y="687.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv10 (1.17x)</text>
+<rect x="244" y="670" width="208.14" height="15" rx="2" class="av-green"/>
+<text x="458.14" y="677.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">397x</text>
+<rect x="244" y="689" width="184.47" height="15" rx="2" class="av-partial"/>
+<text x="434.47" y="696.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">340x</text>
+<text x="236.00" y="731.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv11 (1.11x)</text>
+<rect x="244" y="714" width="253.77" height="15" rx="2" class="av-green"/>
+<text x="503.77" y="721.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">538x</text>
+<rect x="244" y="733" width="237.74" height="15" rx="2" class="av-partial"/>
+<text x="487.74" y="740.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">483x</text>
+<text x="236.00" y="775.00" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="end" dominant-baseline="central">tv12 (1.29x)</text>
+<rect x="244" y="758" width="397.76" height="15" rx="2" class="av-green"/>
+<text x="647.76" y="765.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">1396x</text>
+<rect x="244" y="777" width="359.71" height="15" rx="2" class="av-partial"/>
+<text x="609.71" y="784.50" font-family="ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" class="av-muted" text-anchor="start" dominant-baseline="central">1085x</text>
+</svg>

@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.1] - 2026-12-30
+## [0.1.1] - 2026-12-31
 
 - Documentation cleanup: tightened README.md, CONTRIBUTING.md, AGENTS.md and
   NOTICE.
@@ -33,6 +33,9 @@
   largest CELT frame (falls back to the direct formula instead of overflowing
   the fixed FFT buffers).
 - Added `docs/EXPLICITIZE.md`.
+- Added the generated performance figure `docs/performance.svg`
+  (`scripts/performance.py`) and documented the measured results in
+  README.md.
 
 ## [0.1.0] - 2026-12-30
 
