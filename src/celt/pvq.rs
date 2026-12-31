@@ -293,8 +293,9 @@ pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
         let (chosen, chosen_below) = if r == 0 {
             (remaining, 0u32)
         } else if index < urow[max_kk] {
-            let avg_magnitude = remaining / (r + 1).max(1);
-            let kk = if avg_magnitude <= 4 {
+            // For positive integers, remaining / (r + 1) <= 4 is exactly
+            // remaining < 5 * (r + 1). The bounded table path cannot overflow.
+            let kk = if remaining < 5 * (r + 1) {
                 let mut kk = max_kk;
                 while kk > 0 && index < urow[kk - 1] {
                     kk -= 1;

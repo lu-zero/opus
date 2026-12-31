@@ -499,14 +499,24 @@ fn combine_block(
     #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
     if use_simd && crate::simd::power9_available() && m >= 4 {
         if let Some(tw) = tw {
-            unsafe {
-                k0 = match r {
-                    2 => combine_radix2_vsx(block, m, tw),
-                    3 => combine_radix3_vsx(block, m, tw),
-                    4 => combine_radix4_vsx(block, m, tw),
-                    5 => combine_radix5_vsx(block, m, tw),
-                    _ => 0,
-                };
+            // Multiplication by the zero twiddle is bit-identical to the
+            // scalar bypass only for finite, nonzero branch components.
+            // Otherwise retain the scalar path for this block.
+            let identity_exact = matches!(r, 2 | 3 | 4 | 5)
+                && (0..r).all(|s| {
+                    let v = block[s * m];
+                    v.re != 0.0 && v.im != 0.0 && v.re.is_finite() && v.im.is_finite()
+                });
+            if identity_exact {
+                unsafe {
+                    k0 = match r {
+                        2 => combine_radix2_vsx(block, m, tw),
+                        3 => combine_radix3_vsx(block, m, tw),
+                        4 => combine_radix4_vsx(block, m, tw),
+                        5 => combine_radix5_vsx(block, m, tw),
+                        _ => 0,
+                    };
+                }
             }
         }
     }
@@ -749,6 +759,93 @@ unsafe fn cmul_vsx(
     let re = vec_madd(xr, yr, vec_neg(vec_mul(xi, yi)));
     let im = vec_madd(xr, yi, vec_mul(xi, yr));
     (re, im)
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+const VSX_REVERSE4_MASK: [u8; 16] = [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3];
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+#[inline]
+unsafe fn reverse4_vsx(v: vector_float) -> vector_float {
+    use std::arch::powerpc64::*;
+    let mask = vec_xl(0, VSX_REVERSE4_MASK.as_ptr());
+    vec_perm(v, v, mask)
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+unsafe fn mdct_pre_vsx(
+    x: &[f32],
+    h: usize,
+    m: usize,
+    pre: &[Complex; MAX_FFT],
+    out: *mut Complex,
+) -> usize {
+    use std::arch::powerpc64::*;
+    let mut n = 0usize;
+    while n + 4 <= m {
+        let even = load_complex4_vsx(x.as_ptr().add(2 * n).cast::<Complex>()).0;
+        let hbase = h - 8 - 2 * n;
+        let pair = load_complex4_vsx(x.as_ptr().add(hbase).cast::<Complex>());
+        let odd_rev = reverse4_vsx(pair.1);
+        let im = vec_neg(even);
+        let p = load_complex4_vsx(pre.as_ptr().add(n));
+        let (re, im) = cmul_vsx(odd_rev, im, p.0, p.1);
+        store_complex4_vsx(out.add(n), re, im);
+        n += 4;
+    }
+    n
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+unsafe fn mdct_post_vsx(
+    transformed: &[Complex],
+    out: &mut [f32],
+    h: usize,
+    m: usize,
+    post: &[Complex; MAX_FFT],
+) {
+    let chunks = m / 4;
+    if chunks == 0 {
+        return;
+    }
+    debug_assert_eq!(m % 4, 0);
+    let t_ptr = transformed.as_ptr();
+    let p_ptr = post.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let compute = |k: usize| {
+        let y = load_complex4_vsx(t_ptr.add(k));
+        let p = load_complex4_vsx(p_ptr.add(k));
+        cmul_vsx(y.0, y.1, p.0, p.1)
+    };
+    let mut low = 0usize;
+    let mut high = chunks;
+    while low < high {
+        if low + 1 == high {
+            let k = low * 4;
+            let (re, im) = compute(k);
+            store_complex4_vsx(out_ptr.add(2 * k).cast::<Complex>(), re, reverse4_vsx(im));
+            break;
+        }
+        let ka = low * 4;
+        let kb = (high - 1) * 4;
+        let (re_a, im_a) = compute(ka);
+        let (re_b, im_b) = compute(kb);
+        store_complex4_vsx(
+            out_ptr.add(2 * ka).cast::<Complex>(),
+            re_a,
+            reverse4_vsx(im_b),
+        );
+        store_complex4_vsx(
+            out_ptr.add(h - 8 - 2 * ka).cast::<Complex>(),
+            re_b,
+            reverse4_vsx(im_a),
+        );
+        low += 1;
+        high -= 1;
+    }
 }
 
 #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
@@ -1283,13 +1380,20 @@ fn inverse_mdct_impl(x: &[f32], out: &mut [f32], use_simd: bool) {
     let mut input_uninit = [std::mem::MaybeUninit::<Complex>::uninit(); MAX_FFT];
     let input_ptr = input_uninit.as_mut_ptr() as *mut Complex;
     #[allow(unused_mut)]
-    #[allow(unused_mut)]
     let mut start = 0usize;
     #[cfg(target_arch = "aarch64")]
     if use_simd && m >= 4 {
         if let Some(pre) = pre_table {
             unsafe {
                 start = mdct_pre_neon(x, h, m, pre, input_ptr);
+            }
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    if use_simd && crate::simd::power9_available() && m >= 4 {
+        if let Some(pre) = pre_table {
+            unsafe {
+                start = mdct_pre_vsx(x, h, m, pre, input_ptr);
             }
         }
     }
@@ -1329,6 +1433,15 @@ fn inverse_mdct_impl(x: &[f32], out: &mut [f32], use_simd: bool) {
         if use_simd && m >= 4 {
             unsafe {
                 mdct_post_neon(transformed, out, h, m, post);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    if let Some(post) = post_table {
+        if use_simd && crate::simd::power9_available() && m >= 4 {
+            unsafe {
+                mdct_post_vsx(transformed, out, h, m, post);
             }
             return;
         }
@@ -1730,6 +1843,42 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    #[test]
+    fn power9_mdct_signed_zero_matches_scalar() {
+        if !crate::simd::power9_available() {
+            return;
+        }
+        for &h in &[120usize, 240, 480, 960] {
+            for pattern in 0..3 {
+                let x: Vec<f32> = (0..h)
+                    .map(|k| match pattern {
+                        0 => 0.0,
+                        1 => -0.0,
+                        _ => {
+                            if k % 2 == 0 {
+                                0.0
+                            } else {
+                                -0.0
+                            }
+                        }
+                    })
+                    .collect();
+                let scalar = inverse_mdct_scalar(&x);
+                let got = inverse_mdct(&x);
+                for j in 0..h {
+                    assert_eq!(
+                        scalar[j].to_bits(),
+                        got[j].to_bits(),
+                        "h={h} pattern={pattern} j={j} scalar={} simd={}",
+                        scalar[j],
+                        got[j]
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn mdct_matches_direct_formula() {
         for h in [2usize, 4, 6, 8, 10, 12, 20, 60, 120] {
@@ -1789,6 +1938,43 @@ mod tests {
                     }
                 }
                 m = n;
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    #[test]
+    fn power9_combine_preserves_zero_twiddle_bypass() {
+        if !crate::simd::power9_available() {
+            return;
+        }
+        let trig = super::mdct_trig();
+        for (m, r) in [(4usize, 2usize), (4, 3), (4, 4), (6, 5)] {
+            let n = m * r;
+            let tw = &trig.stages[super::stage_index(n).unwrap()];
+            let mut input = vec![super::Complex::default(); n];
+            for s in 1..r {
+                input[s * m] = super::Complex::new(f32::INFINITY, 1.0);
+            }
+            let mut scalar = input.clone();
+            let mut vector = input.clone();
+            super::combine_block(&mut scalar, m, r, Some(tw), trig, false);
+            super::combine_block(&mut vector, m, r, Some(tw), trig, true);
+            for i in 0..n {
+                assert_eq!(
+                    scalar[i].re.to_bits(),
+                    vector[i].re.to_bits(),
+                    "m={m} r={r} i={i} re scalar={} vector={}",
+                    scalar[i].re,
+                    vector[i].re
+                );
+                assert_eq!(
+                    scalar[i].im.to_bits(),
+                    vector[i].im.to_bits(),
+                    "m={m} r={r} i={i} im scalar={} vector={}",
+                    scalar[i].im,
+                    vector[i].im
+                );
             }
         }
     }

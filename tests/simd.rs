@@ -71,7 +71,7 @@ fn rotate_pass_matches_scalar_bit_for_bit() {
                     );
                 }
                 #[cfg(target_arch = "aarch64")]
-                if stride >= 4 {
+                {
                     let mut neon = base.clone();
                     unsafe { simd::pvq_rotate_pass_neon(&mut neon, stride, a, b) };
                     for i in 0..len {
@@ -84,6 +84,14 @@ fn rotate_pass_matches_scalar_bit_for_bit() {
                     unsafe { simd::pvq_rotate_pass_rvv(&mut rvv, stride, a, b) };
                     for i in 0..len {
                         assert_eq!(scalar[i].to_bits(), rvv[i].to_bits());
+                    }
+                }
+                #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+                if simd::power9_available() {
+                    let mut vsx = base.clone();
+                    unsafe { simd::pvq_rotate_pass_vsx(&mut vsx, stride, a, b) };
+                    for i in 0..len {
+                        assert_eq!(scalar[i].to_bits(), vsx[i].to_bits());
                     }
                 }
             }
@@ -138,7 +146,7 @@ fn fir8_dot_matches_scalar_bit_for_bit() {
 fn postfilter_comb_add_matches_scalar_bit_for_bit() {
     let mut state = 0x31415926u32;
     for &len in &[32usize, 33, 40, 47, 64, 96, 127, 256, 305] {
-        for &period in &[15usize, 16, 17, 31, 64] {
+        for &period in &[2usize, 3, 4, 5, 6, 7, 8, 15, 16, 17, 31, 64] {
             if len < period + 8 {
                 continue;
             }
@@ -179,6 +187,18 @@ fn postfilter_comb_add_matches_scalar_bit_for_bit() {
                         assert_eq!(scalar[i].to_bits(), neon[i].to_bits());
                     }
                 }
+                #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+                if simd::power9_available() {
+                    let mut vsx = base.clone();
+                    unsafe {
+                        simd::postfilter_comb_add_vsx(
+                            &mut vsx, start, end, period, gain, g0, g1, g2,
+                        );
+                    }
+                    for i in 0..len {
+                        assert_eq!(scalar[i].to_bits(), vsx[i].to_bits());
+                    }
+                }
             }
         }
     }
@@ -202,7 +222,21 @@ fn postfilter_crossfade_matches_scalar_bit_for_bit() {
     }
     let mut state = 0x27182818u32;
     for &len in &[40usize, 64, 65, 96, 127, 200, 305] {
-        for &(fp, tp) in &[(15usize, 15usize), (15, 31), (31, 16), (64, 64)] {
+        for &(fp, tp) in &[
+            (4usize, 4usize),
+            (4, 5),
+            (5, 4),
+            (5, 5),
+            (4, 6),
+            (6, 4),
+            (5, 6),
+            (6, 5),
+            (6, 6),
+            (15, 15),
+            (15, 31),
+            (31, 16),
+            (64, 64),
+        ] {
             let base: Vec<f32> = (0..len)
                 .map(|_| ((xorshift(&mut state) as f32) / 4294967296.0) * 2.0 - 1.0)
                 .collect();
@@ -254,6 +288,32 @@ fn postfilter_crossfade_matches_scalar_bit_for_bit() {
                     for i in 0..len {
                         assert_eq!(scalar[i].to_bits(), dispatched[i].to_bits());
                     }
+                    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+                    if simd::power9_available() {
+                        let mut vsx = base.clone();
+                        unsafe {
+                            simd::postfilter_crossfade_add_vsx(
+                                &mut vsx,
+                                start,
+                                end,
+                                local_base,
+                                fp,
+                                0.46875,
+                                0.3066406250,
+                                0.21704062,
+                                0.12963867,
+                                tp,
+                                0.28125,
+                                0.7998046875,
+                                0.1000976562,
+                                0.0,
+                                &w_sq,
+                            );
+                        }
+                        for i in 0..len {
+                            assert_eq!(scalar[i].to_bits(), vsx[i].to_bits());
+                        }
+                    }
                 }
             }
         }
@@ -269,6 +329,22 @@ fn fir8_dot_i16_matches_scalar_bit_for_bit() {
         simd::fir8_dot_i16_scalar(&fixed_h, &fixed_c),
         simd::fir8_dot_i16(&fixed_h, &fixed_c)
     );
+    let extreme = [-32768i16; 8];
+    assert_eq!(simd::fir8_dot_i16_scalar(&extreme, &extreme), 8_589_934_592);
+    assert_eq!(
+        simd::fir8_dot_i16_scalar(&extreme, &extreme),
+        simd::fir8_dot_i16(&extreme, &extreme)
+    );
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(simd::fir8_dot_i16_scalar(&extreme, &extreme), unsafe {
+        simd::fir8_dot_i16_neon(extreme.as_ptr(), extreme.as_ptr())
+    });
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    if simd::power9_available() {
+        assert_eq!(simd::fir8_dot_i16_scalar(&extreme, &extreme), unsafe {
+            simd::fir8_dot_i16_vsx(extreme.as_ptr(), extreme.as_ptr())
+        });
+    }
     for _ in 0..256 {
         let mut h = [0i16; 8];
         let mut c = [0i16; 8];
@@ -290,6 +366,29 @@ fn fir8_dot_i16_matches_scalar_bit_for_bit() {
         {
             let got = unsafe { simd::fir8_dot_i16_neon(h.as_ptr(), c.as_ptr()) };
             assert_eq!(simd::fir8_dot_i16_scalar(&h, &c), got);
+        }
+        #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+        if simd::power9_available() {
+            let got = unsafe { simd::fir8_dot_i16_vsx(h.as_ptr(), c.as_ptr()) };
+            assert_eq!(simd::fir8_dot_i16_scalar(&h, &c), got);
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    if simd::power9_available() {
+        for h_offset in 0..4 {
+            for c_offset in 0..4 {
+                let h_storage = [1i16, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12];
+                let c_storage = [13i16, -14, 15, -16, 17, -18, 19, -20, 21, -22, 23, -24];
+                let h = &h_storage[h_offset..h_offset + 8];
+                let c: &[i16; 8] = c_storage[c_offset..c_offset + 8].try_into().unwrap();
+                let got =
+                    unsafe { simd::fir8_dot_i16_vsx(h.as_ptr(), c_storage[c_offset..].as_ptr()) };
+                assert_eq!(
+                    simd::fir8_dot_i16_scalar(h, c),
+                    got,
+                    "h_offset={h_offset} c_offset={c_offset}"
+                );
+            }
         }
     }
 }
@@ -387,6 +486,43 @@ fn silk_upsample_fir_matches_scalar_bit_for_bit() {
             }
         }
     }
+
+    for &c in &[32767i16, -32768] {
+        let coefficients = [[c; 8]; 12];
+        let h = [-32768i16; 8];
+        let frac_table = [0u8; 97];
+        let mut scalar = Vec::new();
+        let mut dispatched = Vec::new();
+        av_opus::simd::silk_upsample_fir_scalar(
+            &h,
+            8,
+            &coefficients,
+            &frac_table,
+            1,
+            1,
+            1,
+            &mut scalar,
+        );
+        av_opus::simd::silk_upsample_fir(
+            &h,
+            8,
+            &coefficients,
+            &frac_table,
+            1,
+            1,
+            1,
+            &mut dispatched,
+        );
+        assert_eq!(scalar, dispatched, "coefficient={c}");
+        #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+        if simd::power9_available() {
+            let mut vsx = Vec::new();
+            unsafe {
+                simd::silk_upsample_fir_vsx(&h, 8, &coefficients, &frac_table, 1, 1, 1, &mut vsx);
+            }
+            assert_eq!(scalar, vsx, "direct VSX coefficient={c}");
+        }
+    }
 }
 
 #[test]
@@ -413,6 +549,97 @@ fn silk_lpc_dot_matches_scalar_bit_for_bit() {
                     unsafe { simd::silk_lpc_dot_vsx(&z, &a, seed) },
                     "power9 len={len}"
                 );
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    if simd::power9_available() {
+        for &(z_len, a_len) in &[
+            (1usize, 1usize),
+            (5, 3),
+            (3, 5),
+            (16, 10),
+            (10, 16),
+            (17, 4),
+            (4, 17),
+        ] {
+            let z_storage: Vec<i32> = (0..z_len + 4)
+                .map(|_| xorshift(&mut state) as i32)
+                .collect();
+            let a_storage: Vec<i32> = (0..a_len + 4)
+                .map(|_| xorshift(&mut state) as i32)
+                .collect();
+            let z = &z_storage[1..1 + z_len];
+            let a = &a_storage[2..2 + a_len];
+            let seed = xorshift(&mut state) as i32;
+            assert_eq!(
+                simd::silk_lpc_dot_scalar(z, a, seed),
+                unsafe { simd::silk_lpc_dot_vsx(z, a, seed) },
+                "z_len={z_len} a_len={a_len}"
+            );
+        }
+        let z: Vec<i32> = (0..16)
+            .map(|i| if i % 2 == 0 { i32::MIN } else { i32::MAX })
+            .collect();
+        let a: Vec<i32> = (0..16)
+            .map(|i| match i % 4 {
+                0 => i32::MAX,
+                1 => i32::MIN,
+                2 => -1,
+                _ => 1,
+            })
+            .collect();
+        assert_eq!(simd::silk_lpc_dot_scalar(&z, &a, i32::MIN), unsafe {
+            simd::silk_lpc_dot_vsx(&z, &a, i32::MIN)
+        });
+    }
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[test]
+fn power9_unaligned_subslices_preserve_canaries() {
+    if !simd::power9_available() {
+        return;
+    }
+    let mut state = 0x64f0c9a3u32;
+    for len in [1usize, 2, 3, 4, 5, 7, 8, 9, 17] {
+        for offset in 0..4 {
+            let storage: Vec<i32> = (0..len + 8).map(|_| xorshift(&mut state) as i32).collect();
+            let input = &storage[offset..offset + len];
+            let mut scalar = vec![-1234.5f32; len + 8];
+            let mut got = scalar.clone();
+            simd::pvq_scale_scalar(input, 0.1234567, &mut scalar[3..]);
+            unsafe { simd::pvq_scale_vsx(input, 0.1234567, &mut got[3..]) };
+            for i in 0..scalar.len() {
+                assert_eq!(
+                    scalar[i].to_bits(),
+                    got[i].to_bits(),
+                    "scale len={len} offset={offset} i={i}"
+                );
+            }
+        }
+    }
+
+    for len in [5usize, 9, 17] {
+        for stride in [4usize, 5, 8] {
+            for offset in 0..4 {
+                let storage: Vec<f32> = (0..len + 8)
+                    .map(|_| (xorshift(&mut state) as f32) / 4294967296.0)
+                    .collect();
+                let mut scalar = storage.clone();
+                let mut got = storage.clone();
+                simd::pvq_rotate_pass_scalar(&mut scalar[offset..offset + len], stride, 0.7, -0.3);
+                unsafe {
+                    simd::pvq_rotate_pass_vsx(&mut got[offset..offset + len], stride, 0.7, -0.3)
+                };
+                for i in 0..scalar.len() {
+                    assert_eq!(
+                        scalar[i].to_bits(),
+                        got[i].to_bits(),
+                        "rotate len={len} stride={stride} offset={offset} i={i}"
+                    );
+                }
             }
         }
     }

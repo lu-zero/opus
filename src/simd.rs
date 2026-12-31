@@ -181,8 +181,10 @@ fn rnd64_local(x: i64, s: u32) -> i64 {
 
 /// SILK fractional upsampler FIR stage, dispatching to NEON/RVV where
 /// available.  The result is bit-identical to [`silk_upsample_fir_scalar`].
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
 #[allow(clippy::too_many_arguments)]
-pub fn silk_upsample_fir(
+#[inline]
+fn silk_upsample_fir_impl<const ASSUME_BOUNDED: bool>(
     h: &[i16],
     base: usize,
     coefficients: &[[i16; 8]; 12],
@@ -236,9 +238,133 @@ pub fn silk_upsample_fir(
     }
     #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
     {
-        if power9_available() {
+        // Without a -32768 coefficient, every product pair is bounded by
+        // 2 * 32768 * 32767 < i32::MAX, so the shorter reduction is exact.
+        let bounded = ASSUME_BOUNDED
+            || coefficients
+                .iter()
+                .all(|row| row.iter().all(|&c| c != -32768));
+        if power9_available() && bounded {
             unsafe {
-                silk_upsample_fir_vsx(h, base, coefficients, frac_table, fo, fs, n_out, out);
+                silk_upsample_fir_vsx_impl::<true>(
+                    h,
+                    base,
+                    coefficients,
+                    frac_table,
+                    fo,
+                    fs,
+                    n_out,
+                    out,
+                );
+            }
+        } else {
+            // The fully widened whole-frame variant is slower than scalar for
+            // arbitrary coefficients, so retain the scalar fallback here.
+            silk_upsample_fir_scalar(h, base, coefficients, frac_table, fo, fs, n_out, out);
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", not(feature = "power9")))]
+    {
+        silk_upsample_fir_scalar(h, base, coefficients, frac_table, fo, fs, n_out, out);
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
+    )))]
+    {
+        silk_upsample_fir_scalar(h, base, coefficients, frac_table, fo, fs, n_out, out);
+    }
+}
+
+/// SILK fractional upsampler FIR stage with runtime coefficient validation.
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn silk_upsample_fir(
+    h: &[i16],
+    base: usize,
+    coefficients: &[[i16; 8]; 12],
+    frac_table: &[u8; 97],
+    fo: usize,
+    fs: usize,
+    n_out: usize,
+    out: &mut Vec<i32>,
+) {
+    silk_upsample_fir_impl::<false>(h, base, coefficients, frac_table, fo, fs, n_out, out);
+}
+
+/// SILK fractional upsampler using the specification's bounded coefficient table.
+///
+/// # Safety
+/// `coefficients` must not contain -32768, so every product pair fits in i32.
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) unsafe fn silk_upsample_fir_bounded(
+    h: &[i16],
+    base: usize,
+    coefficients: &[[i16; 8]; 12],
+    frac_table: &[u8; 97],
+    fo: usize,
+    fs: usize,
+    n_out: usize,
+    out: &mut Vec<i32>,
+) {
+    silk_upsample_fir_impl::<true>(h, base, coefficients, frac_table, fo, fs, n_out, out);
+}
+
+/// SILK fractional upsampler FIR stage, dispatching to NEON/RVV where
+/// available. The result is bit-identical to [`silk_upsample_fir_scalar`].
+#[cfg(not(all(target_arch = "powerpc64", feature = "power9")))]
+#[allow(clippy::too_many_arguments)]
+pub fn silk_upsample_fir(
+    h: &[i16],
+    base: usize,
+    coefficients: &[[i16; 8]; 12],
+    frac_table: &[u8; 97],
+    fo: usize,
+    fs: usize,
+    n_out: usize,
+    out: &mut Vec<i32>,
+) {
+    if n_out > 0 {
+        assert!(fo > 0, "silk_upsample_fir requires fo > 0");
+        assert!(
+            fo <= frac_table.len(),
+            "silk_upsample_fir requires fo <= frac_table.len()"
+        );
+        assert!(base >= 8, "silk_upsample_fir requires base >= 8");
+        let last_numerator = (n_out - 1)
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(fs))
+            .expect("silk_upsample_fir index overflow");
+        let j_max = last_numerator / fo;
+        let end = base
+            .checked_add(j_max)
+            .expect("silk_upsample_fir index overflow");
+        assert!(
+            end <= h.len(),
+            "silk_upsample_fir history slice out of bounds"
+        );
+        for &f in &frac_table[..fo] {
+            assert!(
+                (f as usize) < coefficients.len(),
+                "silk_upsample_fir coefficient index out of range"
+            );
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            silk_upsample_fir_neon(h, base, coefficients, frac_table, fo, fs, n_out, out);
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_available() {
+            unsafe {
+                silk_upsample_fir_rvv(h, base, coefficients, frac_table, fo, fs, n_out, out);
             }
         } else {
             silk_upsample_fir_scalar(h, base, coefficients, frac_table, fo, fs, n_out, out);
@@ -535,8 +661,8 @@ unsafe fn postfilter_crossfade_add_rvv(
 /// Scalar reference for the constant-tap CELT post-filter loop.
 ///
 /// `start` must be at least `period + 2`, and `end` must not exceed `x.len()`.
-/// Each output only reads samples at least `period - 2` positions earlier, so
-/// four consecutive outputs are independent.
+/// When `period >= 6`, each output only reads samples at least four positions
+/// earlier, so four consecutive outputs are independent.
 #[inline]
 pub fn postfilter_comb_add_scalar(
     x: &mut [f32],
@@ -580,7 +706,7 @@ pub fn postfilter_comb_add(
     assert!(end <= x.len(), "postfilter_comb_add end out of bounds");
     #[cfg(target_arch = "aarch64")]
     {
-        if period >= 4 {
+        if period >= 6 {
             unsafe {
                 postfilter_comb_add_neon(x, start, end, period, gain, g0, g1, g2);
             }
@@ -590,7 +716,7 @@ pub fn postfilter_comb_add(
     }
     #[cfg(target_arch = "riscv64")]
     {
-        if rvv_available() && period >= 4 {
+        if rvv_available() && period >= 6 {
             unsafe {
                 postfilter_comb_add_rvv(x, start, end, period, gain, g0, g1, g2);
             }
@@ -600,7 +726,7 @@ pub fn postfilter_comb_add(
     }
     #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
     {
-        if power9_available() && period >= 4 {
+        if power9_available() && period >= 6 {
             unsafe {
                 postfilter_comb_add_vsx(x, start, end, period, gain, g0, g1, g2);
             }
@@ -869,7 +995,7 @@ pub fn postfilter_crossfade_add(
     );
     #[cfg(target_arch = "aarch64")]
     {
-        if from_period.min(to_period) >= 4 {
+        if from_period.min(to_period) >= 6 {
             unsafe {
                 postfilter_crossfade_add_neon(
                     x,
@@ -911,7 +1037,7 @@ pub fn postfilter_crossfade_add(
     }
     #[cfg(target_arch = "riscv64")]
     {
-        if rvv_available() && from_period.min(to_period) >= 4 {
+        if rvv_available() && from_period.min(to_period) >= 6 {
             unsafe {
                 postfilter_crossfade_add_rvv(
                     x,
@@ -953,7 +1079,7 @@ pub fn postfilter_crossfade_add(
     }
     #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
     {
-        if power9_available() && from_period.min(to_period) >= 4 {
+        if power9_available() && from_period.min(to_period) >= 6 {
             unsafe {
                 postfilter_crossfade_add_vsx(
                     x,
@@ -1097,6 +1223,10 @@ pub unsafe fn postfilter_comb_add_neon(
     g2: f32,
 ) {
     use std::arch::aarch64::*;
+    if period < 6 {
+        postfilter_comb_add_scalar(x, start, end, period, gain, g0, g1, g2);
+        return;
+    }
     let vg0 = vdupq_n_f32(g0);
     let vg1 = vdupq_n_f32(g1);
     let vg2 = vdupq_n_f32(g2);
@@ -1208,6 +1338,26 @@ pub unsafe fn postfilter_crossfade_add_neon(
     window_sq: &[f32; 120],
 ) {
     use std::arch::aarch64::*;
+    if from_period.min(to_period) < 6 {
+        postfilter_crossfade_add_scalar(
+            x,
+            start,
+            end,
+            local_base,
+            from_period,
+            from_gain,
+            fg0,
+            fg1,
+            fg2,
+            to_period,
+            to_gain,
+            tg0,
+            tg1,
+            tg2,
+            window_sq,
+        );
+        return;
+    }
     let vfg0 = vdupq_n_f32(fg0);
     let vfg1 = vdupq_n_f32(fg1);
     let vfg2 = vdupq_n_f32(fg2);
@@ -1300,11 +1450,14 @@ pub unsafe fn fir8_dot_i16_neon(h: *const i16, c: *const i16) -> i64 {
     let cv = vld1q_s16(c);
     let p0 = vmull_s16(vget_low_s16(hv), vget_low_s16(cv));
     let p1 = vmull_s16(vget_high_s16(hv), vget_high_s16(cv));
-    // Each pair of products fits in i32 (max 2 * 32768 * 30567 < 2^31).
-    let pairs = vaddq_s32(p0, p1);
-    let lo = vmovl_s32(vget_low_s32(pairs));
-    let hi = vmovl_high_s32(pairs);
-    let sum = vaddq_s64(lo, hi);
+    // Widen each product before adding: two i16 products can overflow i32.
+    let p0_lo = vmovl_s32(vget_low_s32(p0));
+    let p0_hi = vmovl_high_s32(p0);
+    let p1_lo = vmovl_s32(vget_low_s32(p1));
+    let p1_hi = vmovl_high_s32(p1);
+    let sum0 = vaddq_s64(p0_lo, p0_hi);
+    let sum1 = vaddq_s64(p1_lo, p1_hi);
+    let sum = vaddq_s64(sum0, sum1);
     vgetq_lane_s64(sum, 0).wrapping_add(vgetq_lane_s64(sum, 1))
 }
 
@@ -1365,6 +1518,10 @@ unsafe fn fir8_dot_neon(h: *const i32, c: *const i32) -> i64 {
 #[target_feature(enable = "neon")]
 pub unsafe fn pvq_rotate_pass_neon(x: &mut [f32], stride: usize, a: f32, b: f32) {
     use std::arch::aarch64::*;
+    if stride < 4 {
+        pvq_rotate_pass_scalar(x, stride, a, b);
+        return;
+    }
     let r = x.len();
     if stride == 0 || stride >= r {
         return;
@@ -1496,6 +1653,10 @@ pub unsafe fn pvq_scale_vsx(input: &[i32], scale: f32, out: &mut [f32]) {
 #[target_feature(enable = "power9-vector")]
 pub unsafe fn pvq_rotate_pass_vsx(x: &mut [f32], stride: usize, a: f32, b: f32) {
     use std::arch::powerpc64::*;
+    if stride < 4 {
+        pvq_rotate_pass_scalar(x, stride, a, b);
+        return;
+    }
     let r = x.len();
     if stride == 0 || stride >= r {
         return;
@@ -1603,6 +1764,10 @@ pub unsafe fn postfilter_comb_add_vsx(
     g2: f32,
 ) {
     use std::arch::powerpc64::*;
+    if period < 6 {
+        postfilter_comb_add_scalar(x, start, end, period, gain, g0, g1, g2);
+        return;
+    }
     let vg0 = vec_splats(g0);
     let vg1 = vec_splats(g1);
     let vg2 = vec_splats(g2);
@@ -1612,11 +1777,13 @@ pub unsafe fn postfilter_comb_add_vsx(
     let mut n = start;
     while n + 4 <= end {
         let base = n - period - 2;
-        let xm2 = vec_xl(0, cptr.add(base));
-        let xm1 = vec_xl(0, cptr.add(base + 1));
-        let x0 = vec_xl(0, cptr.add(base + 2));
-        let xp1 = vec_xl(0, cptr.add(base + 3));
-        let xp2 = vec_xl(0, cptr.add(base + 4));
+        let v0 = vec_xl(0, cptr.add(base));
+        let v1 = vec_xl(0, cptr.add(base + 4));
+        let xm2 = v0;
+        let xm1 = vec_sld::<_, 12>(v1, v0);
+        let x0 = vec_sld::<_, 8>(v1, v0);
+        let xp1 = vec_sld::<_, 4>(v1, v0);
+        let xp2 = v1;
         let t0 = vec_mul(vg0, x0);
         let t1 = vec_mul(vg1, vec_add(xp1, xm1));
         let t2 = vec_mul(vg2, vec_add(xp2, xm2));
@@ -1656,6 +1823,26 @@ pub unsafe fn postfilter_crossfade_add_vsx(
     window_sq: &[f32; 120],
 ) {
     use std::arch::powerpc64::*;
+    if from_period.min(to_period) < 6 {
+        postfilter_crossfade_add_scalar(
+            x,
+            start,
+            end,
+            local_base,
+            from_period,
+            from_gain,
+            fg0,
+            fg1,
+            fg2,
+            to_period,
+            to_gain,
+            tg0,
+            tg1,
+            tg2,
+            window_sq,
+        );
+        return;
+    }
     let vfg0 = vec_splats(fg0);
     let vfg1 = vec_splats(fg1);
     let vfg2 = vec_splats(fg2);
@@ -1719,6 +1906,25 @@ pub unsafe fn fir8_dot_i16_vsx(h: *const i16, c: *const i16) -> i64 {
     let cv = vec_xl(0, c);
     let pe = vec_mule(hv, cv);
     let po = vec_mulo(hv, cv);
+    // Widen each product before adding: two i16 products can overflow i32.
+    let mut even = [0i32; 4];
+    let mut odd = [0i32; 4];
+    vec_xst(pe, 0, even.as_mut_ptr());
+    vec_xst(po, 0, odd.as_mut_ptr());
+    ((even[0] as i64 + odd[0] as i64) + (even[1] as i64 + odd[1] as i64))
+        + ((even[2] as i64 + odd[2] as i64) + (even[3] as i64 + odd[3] as i64))
+}
+
+/// Fast FIR variant for coefficients other than -32768, whose pair sums fit i32.
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+#[inline(always)]
+unsafe fn fir8_dot_i16_vsx_bounded(h: *const i16, c: *const i16) -> i64 {
+    use std::arch::powerpc64::*;
+    let hv = vec_xl(0, h);
+    let cv = vec_xl(0, c);
+    let pe = vec_mule(hv, cv);
+    let po = vec_mulo(hv, cv);
     let sum = vec_add(pe, po);
     let mut lanes = [0i32; 4];
     vec_xst(sum, 0, lanes.as_mut_ptr());
@@ -1729,7 +1935,7 @@ pub unsafe fn fir8_dot_i16_vsx(h: *const i16, c: *const i16) -> i64 {
 #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
 #[target_feature(enable = "power9-vector")]
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn silk_upsample_fir_vsx(
+unsafe fn silk_upsample_fir_vsx_impl<const BOUNDED: bool>(
     h: &[i16],
     base: usize,
     coefficients: &[[i16; 8]; 12],
@@ -1758,7 +1964,11 @@ pub unsafe fn silk_upsample_fir_vsx(
         let f = *frac_table.get_unchecked(rem) as usize;
         let coeff = coeff_ptr.add(f);
         let lo = base + j - 8;
-        let v = fir8_dot_i16_vsx(h_ptr.add(lo), coeff as *const i16);
+        let v = if BOUNDED {
+            fir8_dot_i16_vsx_bounded(h_ptr.add(lo), coeff as *const i16)
+        } else {
+            fir8_dot_i16_vsx(h_ptr.add(lo), coeff as *const i16)
+        };
         *out_ptr.add(i) = lim16_local(rnd64_local(v, 15) as i32);
         rem += delta;
         if single_step {
@@ -1774,6 +1984,23 @@ pub unsafe fn silk_upsample_fir_vsx(
         }
     }
     out.set_len(n_out);
+}
+
+/// PowerPC VSX implementation of [`silk_upsample_fir`] for arbitrary coefficients.
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn silk_upsample_fir_vsx(
+    h: &[i16],
+    base: usize,
+    coefficients: &[[i16; 8]; 12],
+    frac_table: &[u8; 97],
+    fo: usize,
+    fs: usize,
+    n_out: usize,
+    out: &mut Vec<i32>,
+) {
+    silk_upsample_fir_vsx_impl::<false>(h, base, coefficients, frac_table, fo, fs, n_out, out);
 }
 
 #[cfg(target_arch = "riscv64")]

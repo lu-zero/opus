@@ -17,6 +17,10 @@
   scalar fallback on stable).
 - Fixed RVV accumulator tail policy (`tu`) and validated the safe SIMD wrapper
   preconditions.
+- Fixed POWER9/NEON kernel edge cases found in audit: i16 FIR pair-sum
+  overflow with -32768 coefficients, post-filter vector dispatch for periods
+  below 6, VSX FFT zero-twiddle handling for non-finite/signed-zero inputs,
+  and small-stride PVQ rotation fallbacks. Added VSX MDCT pre/post rotation.
 - Guarded `inverse_mdct`/`inverse_mdct_into` for inputs longer than the
   largest CELT frame (falls back to the direct formula instead of overflowing
   the fixed FFT buffers).

@@ -161,6 +161,22 @@ impl Resampler {
             let n_out = delayed.len() * fo_usize / fs as usize;
             let frac_table = self.frac_table;
             let coefficients = fractional_fir_coefficients();
+            #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+            // SAFETY: this is the fixed specification coefficient table, which
+            // contains no -32768 entry. The callee validates all other inputs.
+            unsafe {
+                crate::simd::silk_upsample_fir_bounded(
+                    &self.h_hist,
+                    base,
+                    coefficients,
+                    &frac_table,
+                    fo_usize,
+                    fs as usize,
+                    n_out,
+                    &mut self.out_buf,
+                );
+            }
+            #[cfg(not(all(target_arch = "powerpc64", feature = "power9")))]
             crate::simd::silk_upsample_fir(
                 &self.h_hist,
                 base,
