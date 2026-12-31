@@ -194,6 +194,39 @@ impl<'a> RangeDecoder<'a> {
         0
     }
 
+    /// Fast path of [`RangeDecoder::decode_symbol`] for frequency tables
+    /// whose entries sum to 256 (all SILK PDFs).
+    ///
+    /// It uses `rng >> 8` and an interval walk without a division or a
+    /// separate frequency sum; the result and final state are identical to
+    /// `decode_symbol`.
+    #[inline]
+    pub fn decode_symbol_256(&mut self, freqs: &[u32]) -> u32 {
+        let scale = self.rng >> 8;
+        let mut fl = 0u32;
+        for (i, &f) in freqs.iter().enumerate() {
+            if f == 0 {
+                continue;
+            }
+            let fh = fl + f;
+            let entry = 256 - fh;
+            let threshold = scale.wrapping_mul(entry);
+            if self.val >= threshold {
+                self.val = self.val.wrapping_sub(threshold);
+                if fl > 0 {
+                    self.rng = scale.wrapping_mul(fh - fl);
+                } else {
+                    self.rng = self.rng.wrapping_sub(threshold);
+                }
+                self.normalize();
+                return i as u32;
+            }
+            fl = fh;
+        }
+        self.error = true;
+        0
+    }
+
     /// Decode a symbol from a list of inverse cumulative frequencies.
     ///
     /// `icdf[k] = ft - fh[k]`, entries non-increasing, last is 0.

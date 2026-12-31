@@ -652,3 +652,28 @@ fn packet_query_helpers() {
     assert_eq!(packet_get_nb_frames(&[0x0b, 0x00]).unwrap(), 0);
     assert_eq!(packet_get_nb_frames(&[0x0b, 0x05]).unwrap(), 5);
 }
+
+#[test]
+fn decode_symbol_256_matches_general() {
+    let data: Vec<u8> = (0..128).map(|i| (i * 97 + 13) as u8).collect();
+    let tables: [[u32; 9]; 4] = [
+        [26, 230, 0, 0, 0, 0, 0, 0, 0],
+        [24, 74, 148, 10, 0, 0, 0, 0, 0],
+        [1, 1, 2, 34, 183, 32, 1, 1, 1],
+        [53, 53, 150, 0, 0, 0, 0, 0, 0],
+    ];
+    for table in &tables {
+        let freqs: Vec<u32> = table.iter().copied().filter(|&f| f != 0).collect();
+        assert_eq!(freqs.iter().sum::<u32>(), 256);
+        let mut a = RangeDecoder::new(&data);
+        let mut b = RangeDecoder::new(&data);
+        for _ in 0..40 {
+            let x = a.decode_symbol(&freqs);
+            let y = b.decode_symbol_256(&freqs);
+            assert_eq!(x, y);
+            assert_eq!(a.range(), b.range());
+            assert_eq!(a.value(), b.value());
+            assert_eq!(a.tell_frac(), b.tell_frac());
+        }
+    }
+}

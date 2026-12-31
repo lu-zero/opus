@@ -53,11 +53,11 @@ impl FrameParams {
         // The active table has two entries for each signal type.  Inactive
         // frames use the two-entry inactive table instead.
         let t = if active {
-            rd.decode_symbol(&FRAME_TYPE_ACTIVE_PDF) as u32 + 2
+            rd.decode_symbol_256(&FRAME_TYPE_ACTIVE_PDF) as u32 + 2
         } else {
             // An inactive activity bit selects the inactive table.  The type
             // itself is still read for every frame.
-            rd.decode_symbol(&FRAME_TYPE_INACTIVE_PDF) as u32
+            rd.decode_symbol_256(&FRAME_TYPE_INACTIVE_PDF) as u32
         };
         let signal_type = SignalType::from_t(t);
         let offset_type = (t & 1) as usize;
@@ -66,19 +66,19 @@ impl FrameParams {
 
         let mut coded_gains = [0i32; 4];
         if conditional {
-            coded_gains[0] = rd.decode_symbol(&GAIN_DELTA_PDF) as i32;
+            coded_gains[0] = rd.decode_symbol_256(&GAIN_DELTA_PDF) as i32;
         } else {
-            coded_gains[0] = 8 * rd.decode_symbol(&GAIN_HIGH_PDF[signal_type.index()]) as i32
-                + rd.decode_symbol(&UNIFORM_8_PDF) as i32;
+            coded_gains[0] = 8 * rd.decode_symbol_256(&GAIN_HIGH_PDF[signal_type.index()]) as i32
+                + rd.decode_symbol_256(&UNIFORM_8_PDF) as i32;
         }
         for s in 1..subframes {
-            coded_gains[s] = rd.decode_symbol(&GAIN_DELTA_PDF) as i32;
+            coded_gains[s] = rd.decode_symbol_256(&GAIN_DELTA_PDF) as i32;
         }
 
         let lsf_index = if wide {
-            rd.decode_symbol(&LSFWIDE_INDEX_PDF[v]) as usize
+            rd.decode_symbol_256(&LSFWIDE_INDEX_PDF[v]) as usize
         } else {
-            rd.decode_symbol(&LSFNARROW_INDEX_PDF[v]) as usize
+            rd.decode_symbol_256(&LSFNARROW_INDEX_PDF[v]) as usize
         };
         let mut residuals = [0i32; 16];
         for k in 0..d {
@@ -92,16 +92,16 @@ impl FrameParams {
             } else {
                 &LSFNARROW_RESIDUAL_PDF[residual_select]
             };
-            let mut r = rd.decode_symbol(residual_pdf) as i32;
+            let mut r = rd.decode_symbol_256(residual_pdf) as i32;
             if r == 0 {
-                r -= rd.decode_symbol(&LSF_EXTENSION_PDF) as i32;
+                r -= rd.decode_symbol_256(&LSF_EXTENSION_PDF) as i32;
             } else if r == 8 {
-                r += rd.decode_symbol(&LSF_EXTENSION_PDF) as i32;
+                r += rd.decode_symbol_256(&LSF_EXTENSION_PDF) as i32;
             }
             residuals[k] = r - 4;
         }
         let lsf_interpolation = if subframes == 4 {
-            rd.decode_symbol(&LSF_INTERPOLATION_PDF) as usize
+            rd.decode_symbol_256(&LSF_INTERPOLATION_PDF) as usize
         } else {
             4
         };
@@ -114,7 +114,7 @@ impl FrameParams {
         let mut ltp_scale = 0i32;
         if voiced {
             if conditional && channel.last_coded_signal.voiced() {
-                let delta = rd.decode_symbol(&LAG_DELTA_PDF) as i32;
+                let delta = rd.decode_symbol_256(&LAG_DELTA_PDF) as i32;
                 if delta != 0 {
                     lag_index = channel
                         .last_coded_lag_index
@@ -130,12 +130,12 @@ impl FrameParams {
             for s in 0..subframes {
                 contour[s] = contour_table[s];
             }
-            ltp_class = rd.decode_symbol(&LTP_CLASS_PDF) as usize;
+            ltp_class = rd.decode_symbol_256(&LTP_CLASS_PDF) as usize;
             for s in 0..subframes {
                 let index = match ltp_class {
-                    0 => rd.decode_symbol(&LTP_INDEX_PDF_0) as usize,
-                    1 => rd.decode_symbol(&LTP_INDEX_PDF_1) as usize,
-                    _ => rd.decode_symbol(&LTP_INDEX_PDF_2) as usize,
+                    0 => rd.decode_symbol_256(&LTP_INDEX_PDF_0) as usize,
+                    1 => rd.decode_symbol_256(&LTP_INDEX_PDF_1) as usize,
+                    _ => rd.decode_symbol_256(&LTP_INDEX_PDF_2) as usize,
                 };
                 ltp_indices[s] = index;
                 let row = match ltp_class {
@@ -148,14 +148,14 @@ impl FrameParams {
                 }
             }
             if !conditional && !no_ltp_scale {
-                let scale_index = rd.decode_symbol(&LTP_SCALE_PDF) as usize;
+                let scale_index = rd.decode_symbol_256(&LTP_SCALE_PDF) as usize;
                 ltp_scale = LTP_SCALE[scale_index];
             } else {
                 // A zero scale selector is index zero, not numeric zero.
                 ltp_scale = LTP_SCALE[0];
             }
         }
-        let seed = rd.decode_symbol(&UNIFORM_4_PDF) as i32;
+        let seed = rd.decode_symbol_256(&UNIFORM_4_PDF) as i32;
         let q = read_excitation(rd, t, n, signal_type);
 
         // "Last coded" includes redundant frames, but all other parameter
@@ -219,11 +219,11 @@ impl FrameParams {
 }
 
 fn read_lag(rd: &mut RangeDecoder, fs_khz: u32) -> i32 {
-    let high = rd.decode_symbol(&LAG_HIGH_PDF) as i32;
+    let high = rd.decode_symbol_256(&LAG_HIGH_PDF) as i32;
     let low = match fs_khz {
-        8 => rd.decode_symbol(&UNIFORM_4_PDF),
-        12 => rd.decode_symbol(&UNIFORM_6_PDF),
-        _ => rd.decode_symbol(&UNIFORM_8_PDF),
+        8 => rd.decode_symbol_256(&UNIFORM_4_PDF),
+        12 => rd.decode_symbol_256(&UNIFORM_6_PDF),
+        _ => rd.decode_symbol_256(&UNIFORM_8_PDF),
     };
     high * (fs_khz as i32 / 2) + low as i32
 }
@@ -231,19 +231,19 @@ fn read_lag(rd: &mut RangeDecoder, fs_khz: u32) -> i32 {
 fn read_contour(rd: &mut RangeDecoder, fs_khz: u32, subframes: usize) -> &'static [i32] {
     match (fs_khz, subframes) {
         (8, 2) => {
-            let i = rd.decode_symbol(&CONTOUR_NB_10_PDF) as usize;
+            let i = rd.decode_symbol_256(&CONTOUR_NB_10_PDF) as usize;
             &CONTOUR_NB_10[i]
         }
         (8, _) => {
-            let i = rd.decode_symbol(&CONTOUR_NB_20_PDF) as usize;
+            let i = rd.decode_symbol_256(&CONTOUR_NB_20_PDF) as usize;
             &CONTOUR_NB_20[i]
         }
         (_, 2) => {
-            let i = rd.decode_symbol(&CONTOUR_WIDE_10_PDF) as usize;
+            let i = rd.decode_symbol_256(&CONTOUR_WIDE_10_PDF) as usize;
             &CONTOUR_WIDE_10[i]
         }
         _ => {
-            let i = rd.decode_symbol(&CONTOUR_WIDE_20_PDF) as usize;
+            let i = rd.decode_symbol_256(&CONTOUR_WIDE_20_PDF) as usize;
             &CONTOUR_WIDE_20[i]
         }
     }
@@ -264,18 +264,18 @@ fn read_excitation_indexed(
     let blocks = (n + 15) / 16;
     let total = blocks * 16;
     let rate_level =
-        rd.decode_symbol(&RATE_LEVEL_PDF[if signal_type.voiced() { 1 } else { 0 }]) as usize;
+        rd.decode_symbol_256(&RATE_LEVEL_PDF[if signal_type.voiced() { 1 } else { 0 }]) as usize;
     let mut counts = vec![0usize; blocks];
     let mut extra = vec![0u32; blocks];
     for b in 0..blocks {
-        let mut c = rd.decode_symbol(&PULSE_COUNT_PDF[rate_level]) as usize;
+        let mut c = rd.decode_symbol_256(&PULSE_COUNT_PDF[rate_level]) as usize;
         let mut e = 0u32;
         while c == 17 {
             e += 1;
             c = if e >= 10 {
-                rd.decode_symbol(&PULSE_COUNT_PDF[10]) as usize
+                rd.decode_symbol_256(&PULSE_COUNT_PDF[10]) as usize
             } else {
-                rd.decode_symbol(&PULSE_COUNT_PDF[9]) as usize
+                rd.decode_symbol_256(&PULSE_COUNT_PDF[9]) as usize
             };
         }
         counts[b] = c;
@@ -293,7 +293,7 @@ fn read_excitation_indexed(
         for j in 0..16 {
             let mut value = q[b * 16 + j];
             for _ in 0..extra[b] {
-                value = 2 * value + rd.decode_symbol(&LSB_PDF) as i32;
+                value = 2 * value + rd.decode_symbol_256(&LSB_PDF) as i32;
             }
             q[b * 16 + j] = value;
         }
@@ -303,7 +303,7 @@ fn read_excitation_indexed(
         for j in 0..16 {
             let at = b * 16 + j;
             if q[at] > 0 {
-                let sign = rd.decode_symbol(&SIGN_PDF[t as usize][c]);
+                let sign = rd.decode_symbol_256(&SIGN_PDF[t as usize][c]);
                 if sign == 0 {
                     q[at] = -q[at];
                 }
@@ -329,7 +329,7 @@ fn split_block(
     if pulses == 0 {
         return;
     }
-    let left = rd.decode_symbol(SPLIT_PDF_FULL[depth][pulses - 1]) as usize;
+    let left = rd.decode_symbol_256(SPLIT_PDF_FULL[depth][pulses - 1]) as usize;
     let right = pulses - left;
     let half = len / 2;
     split_block(rd, left, depth + 1, offset, half, out);

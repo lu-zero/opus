@@ -1,10 +1,30 @@
 //! SILK's integer resamplers (synthesis section 4).
 
+use std::sync::OnceLock;
+
 use super::arith::{lim16, mul16, rnd, rnd64};
 use super::tables::{
     RESAMPLER_UP, RSD_12_8_FIR, RSD_12_8_RECURSIVE, RSD_16_12_FIR, RSD_16_12_RECURSIVE,
     RSD_16_8_FIR, RSD_16_8_RECURSIVE,
 };
+
+/// Combined 8-tap coefficients for the fractional upsampler, indexed by `f`.
+///
+/// The first four taps multiply `h[lo .. lo+4]`, the last four multiply
+/// `h[lo+4 .. lo+8]` (the reversed second filter row).
+fn fractional_fir_coefficients() -> &'static [[i32; 8]; 12] {
+    static COEFFICIENTS: OnceLock<[[i32; 8]; 12]> = OnceLock::new();
+    COEFFICIENTS.get_or_init(|| {
+        let mut table = [[0i32; 8]; 12];
+        for (f, row) in table.iter_mut().enumerate() {
+            for k in 0..4 {
+                row[k] = super::tables::RESAMPLER_FRACTION[f][k];
+                row[4 + k] = super::tables::RESAMPLER_FRACTION[11 - f][3 - k];
+            }
+        }
+        table
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct Resampler {
@@ -90,19 +110,14 @@ impl Resampler {
             let mut rem = 0usize;
             let delta = 2 * fs as usize;
             let h_hist = &self.h_hist;
+            let coefficients = fractional_fir_coefficients();
             for _ in 0..n_out {
                 let f = frac_table[rem];
-                let row_a = &super::tables::RESAMPLER_FRACTION[f];
-                let row_b = &super::tables::RESAMPLER_FRACTION[11 - f];
+                let coeff = &coefficients[f];
                 let idx = base + j;
                 // The zero-padded history has at least 8 samples before `base`.
                 let lo = idx - 8;
-                let hi = idx - 1;
-                let mut v = 0i64;
-                for k in 0..4 {
-                    v += h_hist[lo + k] as i64 * row_a[k] as i64;
-                    v += h_hist[hi - k] as i64 * row_b[k] as i64;
-                }
+                let v = crate::simd::fir8_dot(&h_hist[lo..lo + 8], coeff);
                 out.push(lim16(rnd64(v, 15) as i32));
                 rem += delta;
                 while rem >= fo_usize {

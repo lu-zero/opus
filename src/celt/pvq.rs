@@ -83,8 +83,8 @@ pub(crate) const PVQ_MAX_K: usize = 128;
 struct PvqTables {
     /// `v[n * (PVQ_MAX_K + 1) + k]` = V(n, k), saturated at `u32::MAX`.
     v: Vec<u32>,
-    /// `u[n * (PVQ_MAX_K + 1) + k]` = sum_{j=0..k} V(n, j), saturated at `u64::MAX`.
-    u: Vec<u64>,
+    /// `u[n * (PVQ_MAX_K + 1) + k]` = sum_{j=0..k} V(n, j), saturated at `u32::MAX`.
+    u: Vec<u32>,
 }
 
 static PVQ_TABLES: OnceLock<PvqTables> = OnceLock::new();
@@ -94,7 +94,7 @@ fn tables() -> &'static PvqTables {
     PVQ_TABLES.get_or_init(|| {
         let stride = PVQ_MAX_K + 1;
         let mut v = vec![0u32; (PVQ_MAX_N + 1) * stride];
-        let mut u = vec![0u64; (PVQ_MAX_N + 1) * stride];
+        let mut u = vec![0u32; (PVQ_MAX_N + 1) * stride];
         for n in 0..=PVQ_MAX_N {
             v[n * stride] = 1;
         }
@@ -112,7 +112,7 @@ fn tables() -> &'static PvqTables {
             let mut sum = 0u64;
             for k in 0..=PVQ_MAX_K {
                 sum = sum.saturating_add(v[n * stride + k] as u64);
-                u[n * stride + k] = sum.min(u64::MAX);
+                u[n * stride + k] = sum.min(u32::MAX as u64) as u32;
             }
         }
         PvqTables { v, u }
@@ -247,7 +247,7 @@ pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
         out[..n].copy_from_slice(&y);
         return;
     }
-    let mut index = index as u64;
+    let mut index = index as u32;
     let stride = PVQ_MAX_K + 1;
     let mut remaining = k;
     for pos in 0..n {
@@ -256,38 +256,33 @@ pub fn unrank_vector_into(index: u128, n: usize, k: usize, out: &mut [i32]) {
             return;
         }
         let r = n - 1 - pos;
-        let vrow = &t.v[r * stride..(r + 1) * stride];
-        let vrow_next = &t.v[(r + 1) * stride..(r + 2) * stride];
         let urow = &t.u[r * stride..(r + 1) * stride];
-        let v0 = vrow[remaining] as u64;
-        let v1 = vrow_next[remaining] as u64;
-        let half = (v0 + v1) / 2;
+        // U(r, remaining) = (V(r, remaining) + V(r+1, remaining)) / 2,
+        // the number of non-negative vectors at this position.
+        let half = urow[remaining];
         let negative = index >= half;
         if negative {
             index -= half;
         }
         let first_m = usize::from(negative);
-        let mut chosen = remaining;
-        let mut chosen_below = 0u64;
-        if remaining >= first_m {
-            let max_kk = remaining - first_m;
-            if index < urow[max_kk] {
-                let mut lo = 0usize;
-                let mut hi = max_kk;
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    if index < urow[mid] {
-                        hi = mid;
-                    } else {
-                        lo = mid + 1;
-                    }
-                }
-                let kk = lo;
-                chosen_below = if kk == 0 { 0 } else { urow[kk - 1] };
-                chosen = remaining - kk;
+        let max_kk = remaining - first_m;
+        let (chosen, chosen_below) = if r == 0 {
+            (remaining, 0u32)
+        } else if index < urow[max_kk] {
+            // Most PVQ coordinates have magnitude 0 (kk = max_kk) or 1, so
+            // walking down from max_kk is usually one or two iterations and
+            // sums to O(k) over the whole vector.
+            let mut kk = max_kk;
+            while kk > 0 && index < urow[kk - 1] {
+                kk -= 1;
             }
-        }
-        index = index.saturating_sub(chosen_below);
+            let below = if kk == 0 { 0 } else { urow[kk - 1] };
+            (remaining - kk, below)
+        } else {
+            // Corrupt index: keep the previous deterministic fallback.
+            (remaining, 0)
+        };
+        index -= chosen_below;
         out[pos] = if negative {
             -(chosen as i32)
         } else {
@@ -356,7 +351,11 @@ pub fn normalize_and_spread_with_k(
     if n == 0 {
         return;
     }
-    let energy: f32 = y.iter().map(|&v| (v as i64 * v as i64) as f32).sum();
+    let mut energy = 0.0f32;
+    for &v in y {
+        let vf = v as f32;
+        energy += vf * vf;
+    }
     let scale = if energy > 0.0 {
         gain / energy.sqrt()
     } else {

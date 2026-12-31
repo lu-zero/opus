@@ -87,6 +87,7 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn decode_one(
         &mut self,
         band: usize,
@@ -98,11 +99,13 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         gain: f32,
         fill: u32,
         folding: Option<&[f32]>,
+        out: &mut [f32],
         remaining: &mut i32,
-    ) -> (Vec<f32>, u32, Vec<f32>) {
+    ) -> u32 {
         if n == 1 {
             let (x, mask) = self.decode_n1(remaining);
-            return (vec![x], mask, vec![x]);
+            out[0] = x;
+            return mask;
         }
         let original_blocks = blocks;
         let original_tf = tf_change;
@@ -145,7 +148,7 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             }
         }
 
-        let (mut coefficients, mut mask) = self.decode_partitions(
+        let mut mask = self.decode_partitions(
             band,
             n,
             budget,
@@ -155,11 +158,12 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             gain,
             work_fill,
             work_fold.as_deref().or(folding),
+            out,
             remaining,
         );
         if work_blocks > 1 {
             reorder(
-                &mut coefficients,
+                out,
                 work_blocks << up,
                 blk >> up,
                 original_blocks == 1,
@@ -172,19 +176,17 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             inverse_blocks /= 2;
             inverse_blk *= 2;
             mask |= mask >> inverse_blocks;
-            haar(&mut coefficients, inverse_blk, inverse_blocks);
+            haar(out, inverse_blk, inverse_blocks);
         }
         for k in 0..up {
             mask = spread_fill_pairs(mask);
-            haar(&mut coefficients, n >> k, 1 << k);
+            haar(out, n >> k, 1 << k);
         }
         if original_blocks < 32 {
             mask &= (1u32 << original_blocks) - 1;
         }
-        let norm = (n as f32).sqrt();
-        let folding_output: Vec<f32> = coefficients.iter().map(|x| x * norm).collect();
         let _ = original_tf;
-        (coefficients, mask, folding_output)
+        mask
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -199,10 +201,14 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         gain: f32,
         mut fill: u32,
         folding: Option<&[f32]>,
+        out: &mut [f32],
         remaining: &mut i32,
-    ) -> (Vec<f32>, u32) {
+    ) -> u32 {
         if self.extra && budget > 24 * n as i32 + 27 + 8 + 8 * self.lm as i32 {
-            return self.decode_cube_partition(n, budget, blocks, level, gain, remaining);
+            let (values, mask) =
+                self.decode_cube_partition(n, budget, blocks, level, gain, remaining);
+            out[..values.len()].copy_from_slice(&values);
+            return mask;
         }
         let list = if self.extra {
             CostList::Extra(extra_cost_list(level))
@@ -253,14 +259,13 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             let first_fill = fill;
             let second_fill = fill >> blocks;
             let first_mid = mb >= sb;
-            let first_coeff;
-            let second_coeff;
             let first_mask;
             let second_mask;
 
             if first_mid {
                 let before = *remaining;
-                let decoded = self.decode_partitions(
+                let (first_out, second_out) = out.split_at_mut(n);
+                first_mask = self.decode_partitions(
                     band,
                     n,
                     mb,
@@ -270,16 +275,15 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                     gain * angle.mid,
                     first_fill,
                     first_fold,
+                    first_out,
                     remaining,
                 );
-                first_coeff = decoded.0;
-                first_mask = decoded.1;
                 let decrease = before - *remaining;
                 let extra = mb - decrease;
                 if extra > 24 && angle.itheta != 0 {
                     sb += extra - 24;
                 }
-                let decoded = self.decode_partitions(
+                second_mask = self.decode_partitions(
                     band,
                     n,
                     sb,
@@ -289,13 +293,13 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                     gain * angle.side,
                     second_fill,
                     second_fold,
+                    second_out,
                     remaining,
                 );
-                second_coeff = decoded.0;
-                second_mask = decoded.1;
             } else {
                 let before = *remaining;
-                let decoded = self.decode_partitions(
+                let (first_out, second_out) = out.split_at_mut(n);
+                second_mask = self.decode_partitions(
                     band,
                     n,
                     sb,
@@ -305,16 +309,15 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                     gain * angle.side,
                     second_fill,
                     second_fold,
+                    second_out,
                     remaining,
                 );
-                second_coeff = decoded.0;
-                second_mask = decoded.1;
                 let decrease = before - *remaining;
                 let extra = sb - decrease;
                 if extra > 24 && angle.itheta != 16384 {
                     mb += extra - 24;
                 }
-                let decoded = self.decode_partitions(
+                first_mask = self.decode_partitions(
                     band,
                     n,
                     mb,
@@ -324,16 +327,12 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                     gain * angle.mid,
                     first_fill,
                     first_fold,
+                    first_out,
                     remaining,
                 );
-                first_coeff = decoded.0;
-                first_mask = decoded.1;
             }
-            let mut coefficients = vec![0.0; 2 * n];
-            coefficients[..n].copy_from_slice(&first_coeff);
-            coefficients[n..].copy_from_slice(&second_coeff);
             let mask = first_mask | (second_mask << (b0 >> 1));
-            return (coefficients, mask);
+            return mask;
         }
 
         let refinement_r = self.refinement_resolution(n, xb);
@@ -345,7 +344,9 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             *remaining -= list.cost_at(q);
         }
         if q == 0 && self.xr.is_some() && xb > 16 * n as i32 {
-            return self.cube_vector(n, refinement_r, blocks, gain);
+            let (values, mask) = self.cube_vector(n, refinement_r, blocks, gain);
+            out[..n].copy_from_slice(&values);
+            return mask;
         }
         if q == 0 {
             fill &= if blocks >= 32 {
@@ -354,9 +355,9 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                 (1u32 << blocks) - 1
             };
             if fill == 0 {
-                return (vec![0.0; n], 0);
+                out[..n].fill(0.0);
+                return 0;
             }
-            let mut coefficients = vec![0.0; n];
             let mask;
             if let Some(fold) = folding {
                 for j in 0..n {
@@ -365,12 +366,12 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                     } else {
                         -1.0 / 256.0
                     };
-                    coefficients[j] = fold[j] + noise;
+                    out[j] = fold[j] + noise;
                 }
                 mask = fill;
             } else {
                 for j in 0..n {
-                    coefficients[j] = self.noise() as f32;
+                    out[j] = self.noise() as f32;
                 }
                 mask = if blocks >= 32 {
                     u32::MAX
@@ -378,9 +379,9 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                     (1u32 << blocks) - 1
                 };
             }
-            normalize_to_gain(&mut coefficients, gain);
-            spread_existing(&mut coefficients, blocks, self.spread, 0);
-            return (coefficients, mask);
+            normalize_to_gain(&mut out[..n], gain);
+            spread_existing(&mut out[..n], blocks, self.spread, 0);
+            return mask;
         }
 
         let k = pulses(q);
@@ -390,16 +391,14 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                 y = self.refine_vector(y, n, k, refinement_r);
             }
             let mask = collapse_mask(&y, blocks);
-            let mut coefficients = vec![0.0; n];
-            normalize_and_spread_with_k(&y, gain, blocks, self.spread, k, &mut coefficients);
-            (coefficients, mask)
+            normalize_and_spread_with_k(&y, gain, blocks, self.spread, k, &mut out[..n]);
+            mask
         } else {
             let mut y = [0i32; PVQ_MAX_N];
             decode_vector_into(self.rd, n, k, &mut y[..n]);
             let mask = collapse_mask(&y[..n], blocks);
-            let mut coefficients = vec![0.0; n];
-            normalize_and_spread_with_k(&y[..n], gain, blocks, self.spread, k, &mut coefficients);
-            (coefficients, mask)
+            normalize_and_spread_with_k(&y[..n], gain, blocks, self.spread, k, &mut out[..n]);
+            mask
         }
     }
 
@@ -697,12 +696,18 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         blocks: usize,
         fill: u32,
         folding: Option<&[f32]>,
+        left_out: &mut [f32],
+        right_out: &mut [f32],
+        fold_out: &mut [f32],
         remaining: &mut i32,
-    ) -> (Vec<f32>, Vec<f32>, u32, Vec<f32>) {
+    ) -> u32 {
         if n == 1 {
             let (x, mask) = self.decode_n1(remaining);
             let (y, _) = self.decode_n1(remaining);
-            return (vec![x], vec![y], mask, vec![x]);
+            left_out[0] = x;
+            right_out[0] = y;
+            fold_out[0] = x;
+            return mask;
         }
         let original_fill = fill;
         let b0 = blocks;
@@ -739,7 +744,8 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                 1.0
             };
             let main_is_y = angle.itheta > 8192;
-            let (z, mask, fold_output) = self.decode_one(
+            let mut z = [0.0f32; 2];
+            let mask = self.decode_one(
                 band,
                 n,
                 mb,
@@ -749,32 +755,30 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                 1.0,
                 original_fill,
                 folding,
+                &mut z,
                 remaining,
             );
-            let other = vec![-sg * z[1], sg * z[0]];
-            let (mut x, mut y) = if main_is_y {
-                (other, z.clone())
-            } else {
-                (z.clone(), other)
-            };
-            for v in &mut x {
-                *v *= angle.mid;
-            }
-            for v in &mut y {
-                *v *= angle.side;
-            }
-            let mut left = vec![0.0; 2];
-            let mut right = vec![0.0; 2];
+            let sqrt2 = 2.0f32.sqrt();
+            fold_out[0] = z[0] * sqrt2;
+            fold_out[1] = z[1] * sqrt2;
+            let other = [-sg * z[1], sg * z[0]];
+            let (mut x, mut y) = if main_is_y { (other, z) } else { (z, other) };
             for j in 0..2 {
-                left[j] = x[j] - y[j];
-                right[j] = x[j] + y[j];
+                x[j] *= angle.mid;
+                y[j] *= angle.side;
+            }
+            for j in 0..2 {
+                let xj = x[j];
+                let yj = y[j];
+                left_out[j] = xj - yj;
+                right_out[j] = xj + yj;
             }
             if angle.inv {
-                for v in &mut right {
-                    *v = -*v;
+                for j in 0..2 {
+                    right_out[j] = -right_out[j];
                 }
             }
-            return (left, right, mask, fold_output);
+            return mask;
         }
 
         let mb = budget.min((budget - angle.delta) / 2).max(0);
@@ -795,14 +799,11 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         } else {
             (xb / 2 - move_xb, xb / 2 + move_xb)
         };
-        let x;
-        let y;
         let xmask;
         let ymask;
-        let fold_output;
         if first_mid {
             let before = *remaining;
-            let decoded = self.decode_one(
+            xmask = self.decode_one(
                 band,
                 n,
                 mb,
@@ -812,11 +813,9 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                 1.0,
                 mid_fill,
                 folding,
+                left_out,
                 remaining,
             );
-            x = decoded.0;
-            xmask = decoded.1;
-            fold_output = decoded.2;
             let decrease = before - *remaining;
             let extra = mb - decrease;
             if extra > 24 && angle.itheta != 0 {
@@ -825,7 +824,7 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             if self.extra {
                 sb = sb.min((*remaining).max(0));
             }
-            let decoded = self.decode_one(
+            ymask = self.decode_one(
                 band,
                 n,
                 sb,
@@ -835,13 +834,12 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                 angle.side,
                 side_fill,
                 None,
+                right_out,
                 remaining,
             );
-            y = decoded.0;
-            ymask = decoded.1;
         } else {
             let before = *remaining;
-            let decoded = self.decode_one(
+            ymask = self.decode_one(
                 band,
                 n,
                 sb,
@@ -851,10 +849,9 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                 angle.side,
                 side_fill,
                 None,
+                right_out,
                 remaining,
             );
-            y = decoded.0;
-            ymask = decoded.1;
             let decrease = before - *remaining;
             let extra = sb - decrease;
             if extra > 24 && angle.itheta != 16384 {
@@ -863,7 +860,7 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             if self.extra {
                 mb = mb.min((*remaining).max(0));
             }
-            let decoded = self.decode_one(
+            xmask = self.decode_one(
                 band,
                 n,
                 mb,
@@ -873,35 +870,43 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
                 1.0,
                 mid_fill,
                 folding,
+                left_out,
                 remaining,
             );
-            x = decoded.0;
-            xmask = decoded.1;
-            fold_output = decoded.2;
         }
-        let xy: f32 = x.iter().zip(y.iter()).map(|(a, b)| a * b).sum();
-        let yy: f32 = y.iter().map(|v| v * v).sum();
+        let norm = (n as f32).sqrt();
+        for j in 0..n {
+            fold_out[j] = left_out[j] * norm;
+        }
+        let mut xy = 0.0f32;
+        let mut yy = 0.0f32;
+        for j in 0..n {
+            let x = left_out[j];
+            let y = right_out[j];
+            xy += x * y;
+            yy += y * y;
+        }
         let el = angle.mid * angle.mid + yy - 2.0 * angle.mid * xy;
         let er = angle.mid * angle.mid + yy + 2.0 * angle.mid * xy;
-        let (left, mut right) = if el < 0.0006 || er < 0.0006 {
+        if el < 0.0006 || er < 0.0006 {
             // The mid-only fallback is the stable limit of the two equations.
-            (x.clone(), x.clone())
+            right_out[..n].copy_from_slice(&left_out[..n]);
         } else {
-            let mut l = vec![0.0; n];
-            let mut r = vec![0.0; n];
+            let sqrt_el = el.sqrt();
+            let sqrt_er = er.sqrt();
             for j in 0..n {
-                l[j] = (angle.mid * x[j] - y[j]) / el.sqrt();
-                r[j] = (angle.mid * x[j] + y[j]) / er.sqrt();
-            }
-            (l, r)
-        };
-        if angle.inv {
-            for v in &mut right {
-                *v = -*v;
+                let xj = left_out[j];
+                let yj = right_out[j];
+                left_out[j] = (angle.mid * xj - yj) / sqrt_el;
+                right_out[j] = (angle.mid * xj + yj) / sqrt_er;
             }
         }
-        let mask = xmask | ymask;
-        (left, right, mask, fold_output)
+        if angle.inv {
+            for j in 0..n {
+                right_out[j] = -right_out[j];
+            }
+        }
+        xmask | ymask
     }
 }
 
@@ -1169,6 +1174,8 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
     };
     let spectrum_len = if extra { 240 * m } else { 120 * m };
     let mut spectrum: [Vec<f32>; 2] = [vec![0.0; spectrum_len], vec![0.0; spectrum_len]];
+    let mut folding_buf = [[0.0f32; PVQ_MAX_N]; 2];
+    let mut fold_scratch = [0.0f32; PVQ_MAX_N];
 
     for i in start..end {
         let n = if ctx.extra {
@@ -1211,7 +1218,6 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
             }
         }
 
-        let mut folding_buf = [[0.0f32; PVQ_MAX_N]; 2];
         let mut folding_has = [false, false];
         let mut fills = [0u32; 2];
         let folding_enabled =
@@ -1271,50 +1277,16 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                     .clamp(0, 16383);
             }
         }
-        let (left, right, mask, fold_output) = if ctx.dual {
-            // Dual stereo is handled below as two independent channels. This
-            // branch is replaced immediately; it only keeps the types simple.
-            (Vec::new(), Vec::new(), 0, Vec::new())
-        } else if channels == 2 {
-            let both_fill = fills[0] | fills[1];
-            ctx.decode_stereo(
-                i,
-                n,
-                b / 1,
-                xb,
-                ctx.blocks,
-                both_fill,
-                if folding_has[0] {
-                    Some(&folding_buf[0][..n])
-                } else {
-                    None
-                },
-                &mut remaining,
-            )
+        let spec_at = if ctx.extra {
+            (100 + 10 * i) * m
         } else {
-            let (x, mask, fold) = ctx.decode_one(
-                i,
-                n,
-                b,
-                xb,
-                ctx.blocks,
-                ctx.tf_change[i],
-                1.0,
-                fills[0],
-                if folding_has[0] {
-                    Some(&folding_buf[0][..n])
-                } else {
-                    None
-                },
-                &mut remaining,
-            );
-            (x, Vec::new(), mask, fold)
+            BAND_EDGES[i] * m
         };
-
         if ctx.dual {
             let bhalf = b / 2;
             for c in 0..channels {
-                let (x, mask, fold) = ctx.decode_one(
+                let dest = &mut spectrum[c][spec_at..spec_at + n];
+                let mask = ctx.decode_one(
                     i,
                     n,
                     bhalf,
@@ -1328,38 +1300,74 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                     } else {
                         None
                     },
+                    dest,
                     &mut remaining,
                 );
                 let at = ctx.position(i);
                 if i + 1 != end && at + n <= ctx.fold[c].len() {
-                    ctx.fold[c][at..at + n].copy_from_slice(&fold);
+                    let norm = (n as f32).sqrt();
+                    for j in 0..n {
+                        ctx.fold[c][at + j] = dest[j] * norm;
+                    }
                 }
                 ctx.masks[c][i] = mask;
-                let spec_at = if ctx.extra {
-                    (100 + 10 * i) * m
-                } else {
-                    BAND_EDGES[i] * m
-                };
-                spectrum[c][spec_at..spec_at + n].copy_from_slice(&x);
             }
-        } else {
+        } else if channels == 2 {
+            let both_fill = fills[0] | fills[1];
+            let (left_vec, right_vec) = spectrum.split_at_mut(1);
+            let left_slice = &mut left_vec[0][spec_at..spec_at + n];
+            let right_slice = &mut right_vec[0][spec_at..spec_at + n];
+            let mask = ctx.decode_stereo(
+                i,
+                n,
+                b / 1,
+                xb,
+                ctx.blocks,
+                both_fill,
+                if folding_has[0] {
+                    Some(&folding_buf[0][..n])
+                } else {
+                    None
+                },
+                left_slice,
+                right_slice,
+                &mut fold_scratch[..n],
+                &mut remaining,
+            );
             let fold_at = ctx.position(i);
             if i + 1 != end && fold_at + n <= ctx.fold[0].len() {
-                ctx.fold[0][fold_at..fold_at + n].copy_from_slice(&fold_output);
+                ctx.fold[0][fold_at..fold_at + n].copy_from_slice(&fold_scratch[..n]);
             }
             ctx.masks[0][i] = mask;
             ctx.masks[1][i] = mask;
-            let at = if ctx.extra {
-                (100 + 10 * i) * m
-            } else {
-                BAND_EDGES[i] * m
-            };
-            spectrum[0][at..at + n].copy_from_slice(&left);
-            if channels == 2 {
-                spectrum[1][at..at + n].copy_from_slice(&right);
-            } else {
-                spectrum[1].fill(0.0);
+        } else {
+            let dest = &mut spectrum[0][spec_at..spec_at + n];
+            let mask = ctx.decode_one(
+                i,
+                n,
+                b,
+                xb,
+                ctx.blocks,
+                ctx.tf_change[i],
+                1.0,
+                fills[0],
+                if folding_has[0] {
+                    Some(&folding_buf[0][..n])
+                } else {
+                    None
+                },
+                dest,
+                &mut remaining,
+            );
+            let at = ctx.position(i);
+            if i + 1 != end && at + n <= ctx.fold[0].len() {
+                let norm = (n as f32).sqrt();
+                for j in 0..n {
+                    ctx.fold[0][at + j] = dest[j] * norm;
+                }
             }
+            ctx.masks[0][i] = mask;
+            ctx.masks[1][i] = mask;
         }
         ctx.balance += ctx.pulse_bits[i] + t;
         ctx.may_move = b > 8 * n as i32;

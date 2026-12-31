@@ -6,6 +6,30 @@ use super::params::FrameParams;
 use super::state::{ChannelState, SignalType};
 use super::tables::EXCITATION_OFFSET;
 
+#[inline]
+fn lpc_sum(z: &[i32], at: usize, a: &[i32; MAX_LSF], d: usize, seed: i32) -> i32 {
+    let prev = &z[at - d..at];
+    let mut sum = seed;
+    match d {
+        10 => {
+            for k in 0..10 {
+                sum = sum.wrapping_add(mul16(prev[9 - k], a[k]));
+            }
+        }
+        16 => {
+            for k in 0..16 {
+                sum = sum.wrapping_add(mul16(prev[15 - k], a[k]));
+            }
+        }
+        _ => {
+            for k in 0..d {
+                sum = sum.wrapping_add(mul16(prev[d - 1 - k], a[k]));
+            }
+        }
+    }
+    sum
+}
+
 pub struct SynthesisResult {
     pub samples: Vec<i32>,
     pub a1: [i32; MAX_LSF],
@@ -117,9 +141,24 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
                     v = mul16(v, scale) << 2;
                 }
                 for i in start - h..start {
+                    let prev = &y[i - d..i];
                     let mut sum = 0i32;
-                    for k in 0..d {
-                        sum = sum.wrapping_add(a[k].wrapping_mul(y[i - 1 - k]));
+                    match d {
+                        10 => {
+                            for k in 0..10 {
+                                sum = sum.wrapping_add(a[k].wrapping_mul(prev[9 - k]));
+                            }
+                        }
+                        16 => {
+                            for k in 0..16 {
+                                sum = sum.wrapping_add(a[k].wrapping_mul(prev[15 - k]));
+                            }
+                        }
+                        _ => {
+                            for k in 0..d {
+                                sum = sum.wrapping_add(a[k].wrapping_mul(prev[d - 1 - k]));
+                            }
+                        }
                     }
                     let x = (y[i] << 12).wrapping_sub(sum);
                     r[i] = mul16(v, lim16(rnd(x, 12)));
@@ -142,10 +181,7 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
                 x = x.wrapping_add(lt.wrapping_shl(1));
                 r[i] = x.wrapping_shl(1);
             }
-            let mut filter_sum = (d / 2) as i32;
-            for k in 0..d {
-                filter_sum = filter_sum.wrapping_add(mul16(z[i - 1 - k], a[k]));
-            }
+            let mut filter_sum = lpc_sum(&z, i, &a, d, (d / 2) as i32);
             filter_sum = filter_sum.clamp(-(1 << 27), (1 << 27) - 1);
             z[i] = lim32(x as i64 + (filter_sum as i64) * 16);
             y[i] = lim16(rnd(mul16(z[i], k_gain >> 6), 8));

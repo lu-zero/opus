@@ -5,12 +5,16 @@
 - Documentation cleanup: tightened README.md, CONTRIBUTING.md, AGENTS.md and
   NOTICE.
 - Performance (same decoded output): cached FFT/MDCT/window/PVQ tables,
-  in-place mixed-radix FFT, pre/post-rotation inverse MDCT, table-based PVQ
-  unranking, fewer per-frame allocations, SILK resampler cleanup. Added
+  iterative in-place mixed-radix FFT for 60/120/240/480, post/pre-rotation
+  inverse MDCT, table-based PVQ unranking, allocation-free CELT band decoding,
+  SILK resampler and range-decoder fast paths. Added
   `examples/bench_packets.rs` and `examples/simd_verify.rs`.
-- Added aarch64 NEON kernels and RISC-V RVV 1.0 kernels (runtime AT_HWCAP
-  detection, scalar fallback) for PVQ scaling/rotation and NEON radix-2/4 FFT
-  combines, with bit-exactness tests.
+- Added aarch64 NEON kernels (FFT radix 2-5 combines, MDCT pre/post rotation,
+  PVQ scaling/rotation, 8-tap FIR dot) and RISC-V RVV 1.0 kernels (AT_HWCAP
+  detection, scalar fallback), with bit-exactness tests.
+- Guarded `inverse_mdct`/`inverse_mdct_into` for inputs longer than the
+  largest CELT frame (falls back to the direct formula instead of overflowing
+  the fixed FFT buffers).
 - Added `docs/EXPLICITIZE.md`.
 
 ## [0.1.0] - 2026-12-30

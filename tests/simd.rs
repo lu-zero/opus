@@ -100,3 +100,30 @@ fn dispatch_capabilities_are_consistent() {
         cfg!(target_arch = "riscv64") && simd::rvv_available()
     );
 }
+
+#[test]
+fn fir8_dot_matches_scalar_bit_for_bit() {
+    let mut state = 0xdeadbeefu32;
+    let mut cases = 0usize;
+    let fixed_h = [-32768i32, 32767, -1, 1, 0, 12345, -23456, 30000];
+    let fixed_c = [30567i32, -3956, 12345, -1, 0, 1, 7, -32768];
+    assert_eq!(
+        simd::fir8_dot_scalar(&fixed_h, &fixed_c),
+        simd::fir8_dot(&fixed_h, &fixed_c)
+    );
+    for _ in 0..256 {
+        let mut h = [0i32; 8];
+        let mut c = [0i32; 8];
+        for k in 0..8 {
+            h[k] = (xorshift(&mut state) as i32) >> 16;
+            c[k] = ((xorshift(&mut state) % 40000) as i32) - 4000;
+        }
+        assert_eq!(
+            simd::fir8_dot_scalar(&h, &c),
+            simd::fir8_dot(&h, &c),
+            "case {cases} h={h:?} c={c:?}"
+        );
+        cases += 1;
+    }
+    assert_eq!(cases, 256);
+}

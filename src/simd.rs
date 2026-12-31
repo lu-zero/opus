@@ -86,6 +86,41 @@ pub fn pvq_rotate_pass_scalar(x: &mut [f32], stride: usize, a: f32, b: f32) {
     if stride == 0 || stride >= r {
         return;
     }
+    if stride == 1 {
+        // Specialised serial pass carrying the updated value in a register.
+        let mut iter = x.iter_mut();
+        let mut prev = match iter.next() {
+            Some(v) => v,
+            None => return,
+        };
+        let mut u = *prev;
+        for slot in iter {
+            let v = *slot;
+            let new_u = a * u - b * v;
+            let new_v = a * v + b * u;
+            *prev = new_u;
+            *slot = new_v;
+            prev = slot;
+            u = new_v;
+        }
+        if r > 2 {
+            let mut i = r - 3;
+            let mut v = x[r - 2];
+            loop {
+                let u = x[i];
+                let new_u = a * u - b * v;
+                let new_v = a * v + b * u;
+                x[i] = new_u;
+                x[i + 1] = new_v;
+                v = new_u;
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+            }
+        }
+        return;
+    }
     for i in 0..r - stride {
         let u = x[i];
         let v = x[i + stride];
@@ -157,6 +192,63 @@ unsafe fn pvq_scale_neon_inner(input: &[i32], scale: f32, out: &mut [f32]) {
         *out_ptr.add(i) = *in_ptr.add(i) as f32 * scale;
         i += 1;
     }
+}
+
+/// aarch64 NEON implementation of [`pvq_rotate_pass`].
+/// Scalar reference for an 8-tap integer FIR dot product.
+///
+/// The result is the exact 64-bit sum of the eight 32-bit products.
+#[inline]
+pub fn fir8_dot_scalar(h: &[i32], c: &[i32; 8]) -> i64 {
+    let mut sum = 0i64;
+    for k in 0..8 {
+        sum = sum.wrapping_add(h[k] as i64 * c[k] as i64);
+    }
+    sum
+}
+
+/// 8-tap integer FIR dot product, using NEON/RVV when available.
+#[inline]
+pub fn fir8_dot(h: &[i32], c: &[i32; 8]) -> i64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { fir8_dot_neon(h.as_ptr(), c.as_ptr()) }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_available() {
+            let mut result: i64 = 0;
+            unsafe {
+                fir8_dot_rvv(h.as_ptr(), c.as_ptr(), &mut result);
+            }
+            return result;
+        }
+        return fir8_dot_scalar(h, c);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        fir8_dot_scalar(h, c)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fir8_dot_neon(h: *const i32, c: *const i32) -> i64 {
+    use std::arch::aarch64::*;
+    let hv0 = vld1q_s32(h);
+    let hv1 = vld1q_s32(h.add(4));
+    let cv0 = vld1q_s32(c);
+    let cv1 = vld1q_s32(c.add(4));
+    let p0 = vmulq_s32(hv0, cv0);
+    let p1 = vmulq_s32(hv1, cv1);
+    let lo0 = vmovl_s32(vget_low_s32(p0));
+    let hi0 = vmovl_high_s32(p0);
+    let lo1 = vmovl_s32(vget_low_s32(p1));
+    let hi1 = vmovl_high_s32(p1);
+    let sum0 = vaddq_s64(lo0, hi0);
+    let sum1 = vaddq_s64(lo1, hi1);
+    let sum = vaddq_s64(sum0, sum1);
+    vgetq_lane_s64(sum, 0).wrapping_add(vgetq_lane_s64(sum, 1))
 }
 
 /// aarch64 NEON implementation of [`pvq_rotate_pass`].
@@ -240,6 +332,34 @@ av_opus_rvv_scale:
     ret
     .size av_opus_rvv_scale, .-av_opus_rvv_scale
 
+    .globl av_opus_rvv_fir8_dot
+    .type av_opus_rvv_fir8_dot, @function
+av_opus_rvv_fir8_dot:
+    li a3, 8
+    vsetvli t2, x0, e64, m2, ta, ma
+    vmv.v.i v4, 0
+.Lav_opus_rvv_fir8_loop:
+    beqz a3, .Lav_opus_rvv_fir8_done
+    vsetvli t0, a3, e32, m1, ta, ma
+    vle32.v v0, (a0)
+    vle32.v v1, (a1)
+    vwmul.vv v2, v0, v1
+    vsetvli zero, t0, e64, m2, ta, ma
+    vadd.vv v4, v4, v2
+    slli t1, t0, 2
+    add a0, a0, t1
+    add a1, a1, t1
+    sub a3, a3, t0
+    j .Lav_opus_rvv_fir8_loop
+.Lav_opus_rvv_fir8_done:
+    vsetvli t0, x0, e64, m2, ta, ma
+    vmv.v.i v6, 0
+    vredsum.vs v8, v4, v6
+    vsetivli zero, 1, e64, m1, ta, ma
+    vse64.v v8, (a2)
+    ret
+    .size av_opus_rvv_fir8_dot, .-av_opus_rvv_fir8_dot
+
     .globl av_opus_rvv_rotate_chunk
     .type av_opus_rvv_rotate_chunk, @function
 av_opus_rvv_rotate_chunk:
@@ -272,6 +392,7 @@ av_opus_rvv_rotate_chunk:
 extern "C" {
     fn av_opus_rvv_scale(input: *const i32, output: *mut f32, len: usize, scale: f32);
     fn av_opus_rvv_rotate_chunk(u: *mut f32, v: *mut f32, len: usize, a: f32, b: f32);
+    fn av_opus_rvv_fir8_dot(h: *const i32, c: *const i32, out: *mut i64);
 }
 
 /// RISC-V RVV 1.0 implementation of [`pvq_scale`].
@@ -279,6 +400,12 @@ extern "C" {
 pub unsafe fn pvq_scale_rvv(input: &[i32], scale: f32, out: &mut [f32]) {
     let n = input.len().min(out.len());
     av_opus_rvv_scale(input.as_ptr(), out.as_mut_ptr(), n, scale);
+}
+
+/// RISC-V RVV 1.0 implementation of [`fir8_dot`].
+#[cfg(target_arch = "riscv64")]
+pub unsafe fn fir8_dot_rvv(h: *const i32, c: *const i32, out: *mut i64) {
+    av_opus_rvv_fir8_dot(h, c, out);
 }
 
 /// RISC-V RVV 1.0 implementation of [`pvq_rotate_pass`].
