@@ -33,6 +33,8 @@ pub struct SilkDecoder {
     last_mid: [i32; 2],
     last_side: [i32; 2],
     last_mid_only: bool,
+    mix_left: Vec<i32>,
+    mix_right: Vec<i32>,
 }
 
 impl Default for SilkDecoder {
@@ -63,6 +65,8 @@ impl SilkDecoder {
             last_mid: [0; 2],
             last_side: [0; 2],
             last_mid_only: false,
+            mix_left: Vec::new(),
+            mix_right: Vec::new(),
         }
     }
 
@@ -162,10 +166,9 @@ impl SilkDecoder {
             };
             side_was_coded = stream_channels == 2 && !mid_only;
 
-            let mid_samples = mid_result.samples;
             let side_samples = side_result.as_ref().map(|r| r.samples.as_slice());
-            let (left, right, last_mid, last_side) = mix_frame(
-                &mid_samples,
+            let (last_mid, last_side) = mix_frame(
+                &mid_result.samples,
                 side_samples,
                 self.last_mid,
                 self.last_side,
@@ -173,11 +176,19 @@ impl SilkDecoder {
                 weights,
                 fs_khz,
                 channels == 2 && stream_channels == 2,
+                &mut self.mix_left,
+                &mut self.mix_right,
             );
+            self.mid.samples_buf = std::mem::take(&mut mid_result.samples);
+            if let Some(mut r) = side_result {
+                self.side.samples_buf = std::mem::take(&mut r.samples);
+            }
             self.last_mid = last_mid;
             self.last_side = last_side;
             self.last_weights = weights;
             self.last_mid_only = mid_only;
+            let left = std::mem::take(&mut self.mix_left);
+            let right = std::mem::take(&mut self.mix_right);
             self.append_resampled(
                 &left,
                 &right,
@@ -189,6 +200,8 @@ impl SilkDecoder {
                 out,
                 &mut out_pos,
             );
+            self.mix_left = left;
+            self.mix_right = right;
         }
         self.stream_channels = stream_channels;
         self.output_channels = channels;
@@ -309,10 +322,10 @@ impl SilkDecoder {
                 None
             };
 
-            let mid_samples = mid_result.as_ref().unwrap().samples.clone();
+            let mid_samples = mid_result.as_ref().unwrap().samples.as_slice();
             let side_samples = side_result.as_ref().map(|r| r.samples.as_slice());
-            let (left, right, last_mid, last_side) = mix_frame(
-                &mid_samples,
+            let (last_mid, last_side) = mix_frame(
+                mid_samples,
                 side_samples,
                 self.last_mid,
                 self.last_side,
@@ -320,11 +333,21 @@ impl SilkDecoder {
                 weights,
                 fs_khz,
                 channels == 2 && stream_channels == 2,
+                &mut self.mix_left,
+                &mut self.mix_right,
             );
+            if let Some(mut r) = mid_result {
+                self.mid.samples_buf = std::mem::take(&mut r.samples);
+            }
+            if let Some(mut r) = side_result {
+                self.side.samples_buf = std::mem::take(&mut r.samples);
+            }
             self.last_mid = last_mid;
             self.last_side = last_side;
             self.last_weights = weights;
             self.last_mid_only = mid_only;
+            let left = std::mem::take(&mut self.mix_left);
+            let right = std::mem::take(&mut self.mix_right);
             self.append_resampled(
                 &left,
                 &right,
@@ -336,6 +359,8 @@ impl SilkDecoder {
                 out,
                 &mut out_pos,
             );
+            self.mix_left = left;
+            self.mix_right = right;
         }
         self.stream_channels = stream_channels;
         self.output_channels = channels;
@@ -391,7 +416,7 @@ impl SilkDecoder {
                 self.side.gain_index = 10;
             }
             let side_ref = side_samples.as_deref();
-            let (left, right, last_mid, last_side) = mix_frame(
+            let (last_mid, last_side) = mix_frame(
                 &mid_samples,
                 side_ref,
                 self.last_mid,
@@ -400,9 +425,13 @@ impl SilkDecoder {
                 self.last_weights,
                 fs_khz,
                 channels == 2 && stream_channels == 2,
+                &mut self.mix_left,
+                &mut self.mix_right,
             );
             self.last_mid = last_mid;
             self.last_side = last_side;
+            let left = std::mem::take(&mut self.mix_left);
+            let right = std::mem::take(&mut self.mix_right);
             self.append_resampled(
                 &left,
                 &right,
@@ -414,6 +443,8 @@ impl SilkDecoder {
                 out,
                 &mut out_pos,
             );
+            self.mix_left = left;
+            self.mix_right = right;
         }
         self.stream_channels = stream_channels;
         self.output_channels = channels;
@@ -641,11 +672,19 @@ fn write_interleaved(
     right: &[i32],
     channels: usize,
 ) {
-    for i in 0..left.len() {
-        out[*pos * channels] = left[i] as i16;
-        if channels == 2 {
-            out[*pos * channels + 1] = right[i] as i16;
+    let n = left.len();
+    let at = *pos * channels;
+    if channels == 2 {
+        let dst = &mut out[at..at + 2 * n];
+        for i in 0..n {
+            dst[2 * i] = left[i] as i16;
+            dst[2 * i + 1] = right[i] as i16;
         }
-        *pos += 1;
+    } else {
+        let dst = &mut out[at..at + n];
+        for i in 0..n {
+            dst[i] = left[i] as i16;
+        }
     }
+    *pos += n;
 }

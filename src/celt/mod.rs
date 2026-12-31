@@ -15,7 +15,6 @@ use crate::error::Error;
 use crate::range::RangeDecoder;
 
 use alloc::Allocation;
-use bands::decode_bands;
 use synth::{PostFilter, SynthState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +47,10 @@ pub struct CeltDecoder {
     stored_decay: [f32; 2],
     last_range: u32,
     last_error: bool,
+    spectrum_buf: [Vec<f32>; 2],
+    fold_buf: [Vec<f32>; 2],
+    extra_spectrum_buf: [Vec<f32>; 2],
+    combined_spectrum_buf: [Vec<f32>; 2],
 }
 
 impl Default for CeltDecoder {
@@ -78,6 +81,10 @@ impl CeltDecoder {
             stored_decay: [0.0; 2],
             last_range: 0,
             last_error: false,
+            spectrum_buf: [Vec::new(), Vec::new()],
+            fold_buf: [Vec::new(), Vec::new()],
+            extra_spectrum_buf: [Vec::new(), Vec::new()],
+            combined_spectrum_buf: [Vec::new(), Vec::new()],
         }
     }
 
@@ -264,47 +271,56 @@ impl CeltDecoder {
                 &allocation,
             ));
         }
-        let (mut spectrum, masks, band_seed) =
-            if let (Some(x), Some(info)) = (xrd.as_mut(), qinfo.as_ref()) {
-                let x_total = 64 * x.storage() as i32;
-                let mut xb = [0i32; 21];
-                xb.copy_from_slice(&info.x_bits[..21]);
-                bands::decode_bands_impl(
-                    rd,
-                    &allocation,
-                    lm,
-                    stream_channels,
-                    start_band,
-                    end_band,
-                    transient,
-                    spread,
-                    tf_change,
-                    total8,
-                    phase_disabled,
-                    self.noise_seed,
-                    Some(x),
-                    x_total,
-                    xb,
-                    false,
-                )
-            } else {
-                decode_bands(
-                    rd,
-                    &allocation,
-                    lm,
-                    stream_channels,
-                    start_band,
-                    end_band,
-                    transient,
-                    spread,
-                    tf_change,
-                    total8,
-                    phase_disabled,
-                    self.noise_seed,
-                )
-            };
+        let mut spectrum = std::mem::take(&mut self.spectrum_buf);
+        let mut fold = std::mem::take(&mut self.fold_buf);
+        let (masks, band_seed) = if let (Some(x), Some(info)) = (xrd.as_mut(), qinfo.as_ref()) {
+            let x_total = 64 * x.storage() as i32;
+            let mut xb = [0i32; 21];
+            xb.copy_from_slice(&info.x_bits[..21]);
+            bands::decode_bands_impl(
+                rd,
+                &allocation,
+                lm,
+                stream_channels,
+                start_band,
+                end_band,
+                transient,
+                spread,
+                tf_change,
+                total8,
+                phase_disabled,
+                self.noise_seed,
+                Some(x),
+                x_total,
+                xb,
+                false,
+                &mut spectrum,
+                &mut fold,
+            )
+        } else {
+            bands::decode_bands_impl(
+                rd,
+                &allocation,
+                lm,
+                stream_channels,
+                start_band,
+                end_band,
+                transient,
+                spread,
+                tf_change,
+                total8,
+                phase_disabled,
+                self.noise_seed,
+                None,
+                0,
+                [0; 21],
+                false,
+                &mut spectrum,
+                &mut fold,
+            )
+        };
 
-        let mut extra_spectrum = None;
+        let mut extra_spectrum: Option<[Vec<f32>; 2]> = None;
         let mut extra_count = 0usize;
         let mut anti_seed = band_seed;
         if let (Some(x), Some(info)) = (xrd.as_mut(), qinfo.as_ref()) {
@@ -327,7 +343,8 @@ impl CeltDecoder {
                     caps: [0; 21],
                 };
                 let x_total = 64 * x.storage() as i32;
-                let (extra, _, seed) = bands::decode_bands_impl(
+                let mut extra_buf = std::mem::take(&mut self.extra_spectrum_buf);
+                let (_, seed) = bands::decode_bands_impl(
                     x,
                     &extra_allocation,
                     lm,
@@ -344,12 +361,30 @@ impl CeltDecoder {
                     x_total,
                     [0; 21],
                     true,
+                    &mut extra_buf,
+                    &mut fold,
                 );
-                extra_spectrum = Some(extra);
+                extra_spectrum = Some(extra_buf);
                 extra_count = info.xe;
                 anti_seed = seed;
             }
         }
+
+        let mut combined_spectrum: Option<[Vec<f32>; 2]> = None;
+        if let Some(extra) = extra_spectrum.as_ref() {
+            let m = 1usize << lm;
+            let mut combined = std::mem::take(&mut self.combined_spectrum_buf);
+            for c in 0..2 {
+                combined[c].resize(240 * m, 0.0);
+                combined[c][..spectrum[c].len()].copy_from_slice(&spectrum[c]);
+                combined[c][100 * m..].copy_from_slice(&extra[c][100 * m..]);
+            }
+            combined_spectrum = Some(combined);
+        }
+        let active: &mut [Vec<f32>; 2] = match combined_spectrum.as_mut() {
+            Some(combined) => combined,
+            None => &mut spectrum,
+        };
 
         let anti_collapse = reserve_anti && rd.bits(1) != 0;
         self.final_energy(
@@ -369,25 +404,16 @@ impl CeltDecoder {
                 end_band,
                 &allocation,
                 &masks,
-                &mut spectrum,
+                active,
                 anti_seed,
             );
-        }
-        if let Some(extra) = extra_spectrum {
-            let m = 1usize << lm;
-            let mut combined: [Vec<f32>; 2] = [vec![0.0; 240 * m], vec![0.0; 240 * m]];
-            for c in 0..2 {
-                combined[c][..spectrum[c].len()].copy_from_slice(&spectrum[c]);
-                combined[c][100 * m..].copy_from_slice(&extra[c][100 * m..]);
-            }
-            spectrum = combined;
         }
         if silence {
             for c in 0..stream_channels {
                 self.energy[c].fill(-28.0);
             }
             for c in 0..2 {
-                spectrum[c].fill(0.0);
+                active[c].fill(0.0);
             }
         }
 
@@ -405,7 +431,7 @@ impl CeltDecoder {
 
         self.rebuild_overlap_tail();
         self.scale_spectrum(
-            &mut spectrum,
+            active,
             lm,
             stream_channels,
             start_band,
@@ -414,7 +440,7 @@ impl CeltDecoder {
         );
         let samples = synth::synthesize(
             &mut self.synth,
-            &spectrum,
+            active,
             stream_channels,
             output_channels,
             lm,
@@ -424,6 +450,14 @@ impl CeltDecoder {
             new_post,
             out,
         );
+        self.spectrum_buf = spectrum;
+        self.fold_buf = fold;
+        if let Some(extra) = extra_spectrum {
+            self.extra_spectrum_buf = extra;
+        }
+        if let Some(combined) = combined_spectrum {
+            self.combined_spectrum_buf = combined;
+        }
         self.last_kind = FrameKind::Normal;
         self.loss_duration = 0;
         self.rebuild_tail = false;
@@ -758,6 +792,9 @@ impl CeltDecoder {
                 let amp = crate::simd::fast_exp2(
                     (self.energy[c][i] + tables::ENERGY_MEAN[i] as f32 / 16.0).min(32.0),
                 );
+                #[cfg(target_arch = "riscv64")]
+                crate::simd::scale_f32(&mut spectrum[c][at..at + n], amp);
+                #[cfg(not(target_arch = "riscv64"))]
                 for x in &mut spectrum[c][at..at + n] {
                     *x *= amp;
                 }
@@ -770,6 +807,9 @@ impl CeltDecoder {
                 let amp = crate::simd::fast_exp2(
                     (self.energy_extra[c][k] + tables::ENERGY_MEAN[k] as f32 / 16.0).min(32.0),
                 );
+                #[cfg(target_arch = "riscv64")]
+                crate::simd::scale_f32(&mut spectrum[c][at..at + n], amp);
+                #[cfg(not(target_arch = "riscv64"))]
                 for x in &mut spectrum[c][at..at + n] {
                     *x *= amp;
                 }

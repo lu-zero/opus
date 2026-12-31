@@ -45,7 +45,7 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
     let offset = EXCITATION_OFFSET[p.signal_type.index()][p.offset_type];
     for i in 0..n {
         seed = next(seed);
-        let q = p.q[i];
+        let q = unsafe { *p.q.get_unchecked(i) };
         let mut e = (q << 14)
             .wrapping_sub(if q > 0 { 1280 } else { 0 })
             .wrapping_add(if q < 0 { 1280 } else { 0 })
@@ -54,7 +54,9 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
             e = e.wrapping_neg();
         }
         seed = seed.wrapping_add(q);
-        channel.excitation[i] = e;
+        unsafe {
+            *channel.excitation.get_unchecked_mut(i) = e;
+        }
     }
 
     if channel.history.len() != m || m == 0 {
@@ -165,7 +167,9 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
                             let mut sum: i32 = $seed;
                             for k in 0..$d {
                                 sum = sum.wrapping_add(
-                                    ((z[$i - $d + k] as i64 * a_rev[k] as i64) >> 16) as i32,
+                                    ((unsafe { *z.get_unchecked($i - $d + k) } as i64
+                                        * unsafe { *a_rev.get_unchecked(k) } as i64)
+                                        >> 16) as i32,
                                 );
                             }
                             sum
@@ -176,26 +180,37 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
                         let mut sum: i32 = $seed;
                         for k in 0..$d {
                             sum = sum.wrapping_add(
-                                ((z[$i - $d + k] as i64 * a_rev[k] as i64) >> 16) as i32,
+                                ((unsafe { *z.get_unchecked($i - $d + k) } as i64
+                                    * unsafe { *a_rev.get_unchecked(k) } as i64)
+                                    >> 16) as i32,
                             );
                         }
                         sum
                     }
                 };
                 let filter_sum = filter_sum.clamp(-(1 << 27), (1 << 27) - 1);
-                z[$i] = lim32($x as i64 + (filter_sum as i64) * 16);
-                channel.history[$i] = lim16(rnd(mul16(z[$i], gain6), 8));
+                let zi = lim32($x as i64 + (filter_sum as i64) * 16);
+                unsafe {
+                    *z.get_unchecked_mut($i) = zi;
+                }
+                let hs = (((zi as i64 * gain6 as i64) + (128 << 16)) >> 24) as i32;
+                unsafe {
+                    *channel.history.get_unchecked_mut($i) = hs.clamp(-32768, 32767);
+                }
             }};
         }
         macro_rules! filter_loop {
             ($d:expr, $seed:expr) => {{
                 if voiced {
                     for i in start..end {
-                        let mut x = channel.excitation[i - m];
+                        let mut x = unsafe { *channel.excitation.get_unchecked(i - m) };
                         let at = i + 2 - lag;
                         let mut lt = 2i32;
                         for j in 0..5 {
-                            lt = lt.wrapping_add(mul16(r[at - j], b[j]));
+                            lt = lt
+                                .wrapping_add(mul16(unsafe { *r.get_unchecked(at - j) }, unsafe {
+                                    *b.get_unchecked(j)
+                                }));
                         }
                         x = x.wrapping_add(lt.wrapping_shl(1));
                         r[i] = x.wrapping_shl(1);
@@ -203,7 +218,7 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
                     }
                 } else {
                     for i in start..end {
-                        let x = channel.excitation[i - m];
+                        let x = unsafe { *channel.excitation.get_unchecked(i - m) };
                         lpc_step!($d, $seed, i, x);
                     }
                 }
@@ -225,7 +240,9 @@ pub fn synthesize(channel: &mut ChannelState, p: &FrameParams) -> SynthesisResul
 
     let total = m + n;
     channel.filter_memory.copy_from_slice(&z[total - 16..total]);
-    let samples = channel.history[m..total].to_vec();
+    let mut samples = std::mem::take(&mut channel.samples_buf);
+    samples.clear();
+    samples.extend_from_slice(&channel.history[m..total]);
     channel.history.copy_within(total - m..total, 0);
     channel.history.truncate(m);
     SynthesisResult {
@@ -246,31 +263,56 @@ pub fn mix_frame(
     weights: [i32; 2],
     fs_khz: u32,
     stereo_output: bool,
-) -> (Vec<i32>, Vec<i32>, [i32; 2], [i32; 2]) {
+    left: &mut Vec<i32>,
+    right: &mut Vec<i32>,
+) -> ([i32; 2], [i32; 2]) {
     let n = mid.len();
-    let zero_side;
+    const ZERO_SIDE: [i32; 320] = [0; 320];
+    let mut zero_side = Vec::new();
     let side_samples = match side {
         Some(s) => s,
         None => {
-            zero_side = vec![0i32; n];
-            &zero_side
+            if n <= ZERO_SIDE.len() {
+                &ZERO_SIDE[..n]
+            } else {
+                zero_side.resize(n, 0);
+                &zero_side
+            }
         }
     };
     let mid_history = last_two(previous_mid, mid);
     let side_history = last_two(previous_side, side_samples);
-    let mut left = vec![0i32; n];
-    let mut right = vec![0i32; n];
+    left.clear();
+    right.clear();
+    left.reserve(n);
+    right.reserve(n);
+    let lptr = left.as_mut_ptr();
+    let rptr = right.as_mut_ptr();
     if !stereo_output {
         for i in 0..n {
             let value = if i == 0 { previous_mid[1] } else { mid[i - 1] };
-            left[i] = value;
-            right[i] = value;
+            unsafe {
+                lptr.add(i).write(value);
+                rptr.add(i).write(value);
+            }
         }
-        return (left, right, mid_history, side_history);
+        unsafe {
+            left.set_len(n);
+            right.set_len(n);
+        }
+        return (mid_history, side_history);
     }
 
     let j_len = 8 * fs_khz as usize;
     let d = 65536 / j_len.max(1) as i32;
+    let step0 = rnd(
+        wrap16(weights[0].wrapping_sub(previous_weights[0])).wrapping_mul(d),
+        16,
+    );
+    let step1 = rnd(
+        wrap16(weights[1].wrapping_sub(previous_weights[1])).wrapping_mul(d),
+        16,
+    );
     for i in 0..n {
         let mid_prev1 = if i == 0 { previous_mid[1] } else { mid[i - 1] };
         let mid_prev2 = if i == 0 {
@@ -286,14 +328,6 @@ pub fn mix_frame(
             side_samples[i - 1]
         };
         let (w0, w1) = if i < j_len {
-            let step0 = rnd(
-                wrap16(weights[0].wrapping_sub(previous_weights[0])).wrapping_mul(d),
-                16,
-            );
-            let step1 = rnd(
-                wrap16(weights[1].wrapping_sub(previous_weights[1])).wrapping_mul(d),
-                16,
-            );
             (
                 previous_weights[0].wrapping_add((i as i32 + 1).wrapping_mul(step0)),
                 previous_weights[1].wrapping_add((i as i32 + 1).wrapping_mul(step1)),
@@ -312,10 +346,16 @@ pub fn mix_frame(
             .wrapping_add(mul16(t, w0))
             .wrapping_add(mul16(mid_prev1.wrapping_shl(11), w1));
         let s = lim16(rnd(s, 8));
-        left[i] = lim16(mid_prev1.wrapping_add(s));
-        right[i] = lim16(mid_prev1.wrapping_sub(s));
+        unsafe {
+            lptr.add(i).write(lim16(mid_prev1.wrapping_add(s)));
+            rptr.add(i).write(lim16(mid_prev1.wrapping_sub(s)));
+        }
     }
-    (left, right, mid_history, side_history)
+    unsafe {
+        left.set_len(n);
+        right.set_len(n);
+    }
+    (mid_history, side_history)
 }
 
 fn last_two(previous: [i32; 2], current: &[i32]) -> [i32; 2] {

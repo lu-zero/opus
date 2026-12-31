@@ -318,14 +318,23 @@ impl Resampler {
     fn double_sample_i32(up_state: &mut [[i32; 3]; 2], x: i32) -> [i32; 2] {
         let mut out = [0i32; 2];
         for g in 0..2 {
+            let state = &mut up_state[g];
             let mut y = x << 10;
-            for j in 0..3 {
-                let old_y = y;
-                let u = y.wrapping_sub(up_state[g][j]);
-                let xx = mul16(u, RESAMPLER_UP[g][j]).wrapping_add(if j == 2 { u } else { 0 });
-                y = up_state[g][j].wrapping_add(xx);
-                up_state[g][j] = old_y.wrapping_add(xx);
-            }
+            let s0 = state[0];
+            let u0 = y.wrapping_sub(s0);
+            let x0 = mul16(u0, RESAMPLER_UP[g][0]);
+            state[0] = y.wrapping_add(x0);
+            y = s0.wrapping_add(x0);
+            let s1 = state[1];
+            let u1 = y.wrapping_sub(s1);
+            let x1 = mul16(u1, RESAMPLER_UP[g][1]);
+            state[1] = y.wrapping_add(x1);
+            y = s1.wrapping_add(x1);
+            let s2 = state[2];
+            let u2 = y.wrapping_sub(s2);
+            let x2 = mul16(u2, RESAMPLER_UP[g][2]).wrapping_add(u2);
+            state[2] = y.wrapping_add(x2);
+            y = s2.wrapping_add(x2);
             out[g] = lim16(rnd(y, 10));
         }
         out
@@ -335,14 +344,23 @@ impl Resampler {
     fn double_sample_i16(up_state: &mut [[i32; 3]; 2], x: i32) -> [i16; 2] {
         let mut out = [0i16; 2];
         for g in 0..2 {
+            let state = &mut up_state[g];
             let mut y = x << 10;
-            for j in 0..3 {
-                let old_y = y;
-                let u = y.wrapping_sub(up_state[g][j]);
-                let xx = mul16(u, RESAMPLER_UP[g][j]).wrapping_add(if j == 2 { u } else { 0 });
-                y = up_state[g][j].wrapping_add(xx);
-                up_state[g][j] = old_y.wrapping_add(xx);
-            }
+            let s0 = state[0];
+            let u0 = y.wrapping_sub(s0);
+            let x0 = mul16(u0, RESAMPLER_UP[g][0]);
+            state[0] = y.wrapping_add(x0);
+            y = s0.wrapping_add(x0);
+            let s1 = state[1];
+            let u1 = y.wrapping_sub(s1);
+            let x1 = mul16(u1, RESAMPLER_UP[g][1]);
+            state[1] = y.wrapping_add(x1);
+            y = s1.wrapping_add(x1);
+            let s2 = state[2];
+            let u2 = y.wrapping_sub(s2);
+            let x2 = mul16(u2, RESAMPLER_UP[g][2]).wrapping_add(u2);
+            state[2] = y.wrapping_add(x2);
+            y = s2.wrapping_add(x2);
             out[g] = lim16(rnd(y, 10)) as i16;
         }
         out

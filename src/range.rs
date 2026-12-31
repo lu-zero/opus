@@ -22,20 +22,22 @@ pub struct RangeDecoder<'a> {
     error: bool,
 }
 
-const fn build_div_magic() -> [u64; 257] {
-    let mut table = [0u64; 257];
+const MAX_DIV_SMALL: usize = 16641;
+
+const fn build_div_magic() -> [u64; MAX_DIV_SMALL + 1] {
+    let mut table = [0u64; MAX_DIV_SMALL + 1];
     let mut ft = 2usize;
-    while ft <= 256 {
+    while ft <= MAX_DIV_SMALL {
         table[ft] = ((1u64 << 32) + ft as u64 - 1) / ft as u64;
         ft += 1;
     }
     table
 }
 
-const DIV_MAGIC: [u64; 257] = build_div_magic();
+const DIV_MAGIC: [u64; MAX_DIV_SMALL + 1] = build_div_magic();
 
 #[inline]
-fn div_small(x: u32, ft: u32) -> u32 {
+pub(crate) fn div_small(x: u32, ft: u32) -> u32 {
     let q = ((x as u64 * DIV_MAGIC[ft as usize]) >> 32) as u32;
     if q as u64 * ft as u64 > x as u64 {
         q - 1
@@ -519,7 +521,7 @@ impl<'a> RangeDecoder<'a> {
     pub fn decode_triangular(&mut self, q: u32) -> u32 {
         let h = q / 2;
         let ft = (h + 1) * (h + 1);
-        let scale = self.rng / ft;
+        let scale = div_small(self.rng, ft);
         let fs = ft - (self.val / scale + 1).min(ft);
 
         let k: u32;
@@ -553,7 +555,7 @@ impl<'a> RangeDecoder<'a> {
     pub fn decode_step(&mut self, q: u32) -> u32 {
         let h = q / 2;
         let ft = 3 * (h + 1) + h;
-        let scale = self.rng / ft;
+        let scale = div_small(self.rng, ft);
         let fs = ft - (self.val / scale + 1).min(ft);
 
         let k: u32;
@@ -619,17 +621,7 @@ impl<'a> RangeDecoder<'a> {
 }
 
 /// Exact integer square root, rounded down.
+#[inline]
 pub fn isqrt(x: u64) -> u64 {
-    if x == 0 {
-        return 0;
-    }
-    let mut r = (x as f64).sqrt() as u64;
-    // Correct any floating point inaccuracy.
-    while (r + 1).saturating_mul(r + 1) <= x {
-        r += 1;
-    }
-    while r.saturating_mul(r) > x {
-        r -= 1;
-    }
-    r
+    x.isqrt()
 }

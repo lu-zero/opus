@@ -71,20 +71,14 @@ pub fn fast_exp2(x: f32) -> f32 {
     }
     let xi = x.floor();
     let f = x - xi;
-    let coeffs = [
-        1.0f32,
-        std::f32::consts::LN_2,
-        0.24022651,
-        0.05550411,
-        0.009618129,
-        0.0013333558,
-        0.0001540353,
-        0.000015252734,
-    ];
-    let mut p = coeffs[7];
-    for i in (0..=6).rev() {
-        p = p * f + coeffs[i];
-    }
+    let mut p = 0.000015252734f32;
+    p = p * f + 0.0001540353;
+    p = p * f + 0.0013333558;
+    p = p * f + 0.009618129;
+    p = p * f + 0.05550411;
+    p = p * f + 0.24022651;
+    p = p * f + std::f32::consts::LN_2;
+    p = p * f + 1.0;
     let scale = f32::from_bits(((xi as i32 + 127) << 23) as u32);
     p * scale
 }
@@ -755,6 +749,95 @@ pub fn postfilter_comb_add(
     }
 }
 
+/// Scalar reference for converting interleaved i16 SILK samples to f32.
+#[inline]
+pub fn i16_to_f32_scale_scalar(out: &mut [f32], input: &[i16], scale: f32) {
+    let n = out.len().min(input.len());
+    for i in 0..n {
+        out[i] = input[i] as f32 * scale;
+    }
+}
+
+/// Convert i16 samples to scaled f32, using RVV where available.
+#[inline]
+pub fn i16_to_f32_scale(out: &mut [f32], input: &[i16], scale: f32) {
+    let n = out.len().min(input.len());
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_available() && n > 0 {
+            unsafe {
+                av_opus_rvv_i16_to_f32_scale(out.as_mut_ptr(), input.as_ptr(), n, scale);
+            }
+            return;
+        }
+    }
+    i16_to_f32_scale_scalar(&mut out[..n], &input[..n], scale);
+}
+
+/// Scalar reference for the CELT stereo band recombination loop.
+#[inline]
+pub fn stereo_recombine_scalar(
+    left: &mut [f32],
+    right: &mut [f32],
+    mid: f32,
+    inv_el: f32,
+    inv_er: f32,
+) {
+    let n = left.len().min(right.len());
+    for j in 0..n {
+        let x = left[j];
+        let y = right[j];
+        left[j] = (mid * x - y) * inv_el;
+        right[j] = (mid * x + y) * inv_er;
+    }
+}
+
+/// CELT stereo band recombination, using RVV where available.
+#[inline]
+pub fn stereo_recombine(left: &mut [f32], right: &mut [f32], mid: f32, inv_el: f32, inv_er: f32) {
+    let n = left.len().min(right.len());
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_available() && n > 0 {
+            unsafe {
+                av_opus_rvv_stereo_recombine(
+                    left.as_mut_ptr(),
+                    right.as_mut_ptr(),
+                    n,
+                    mid,
+                    inv_el,
+                    inv_er,
+                );
+            }
+            return;
+        }
+    }
+    stereo_recombine_scalar(&mut left[..n], &mut right[..n], mid, inv_el, inv_er);
+}
+
+/// Scalar reference for multiplying a slice of f32 by a scalar in place.
+#[inline]
+pub fn scale_f32_scalar(x: &mut [f32], scale: f32) {
+    for v in x {
+        *v *= scale;
+    }
+}
+
+/// Multiply a slice of f32 by a scalar in place, using RVV where available.
+#[inline]
+pub fn scale_f32(x: &mut [f32], scale: f32) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_available() && !x.is_empty() {
+            unsafe {
+                av_opus_rvv_scale_f32(x.as_mut_ptr(), x.len(), scale);
+            }
+            return;
+        }
+    }
+    scale_f32_scalar(x, scale);
+}
+
 /// Scalar reference for scaling a PVQ integer vector to floating point.
 pub fn pvq_scale_scalar(input: &[i32], scale: f32, out: &mut [f32]) {
     let n = input.len().min(out.len());
@@ -820,36 +903,27 @@ pub fn pvq_rotate_pass_scalar(x: &mut [f32], stride: usize, a: f32, b: f32) {
     }
     if stride == 1 {
         // Specialised serial pass carrying the updated value in a register.
-        let mut iter = x.iter_mut();
-        let mut prev = match iter.next() {
-            Some(v) => v,
-            None => return,
-        };
-        let mut u = *prev;
-        for slot in iter {
-            let v = *slot;
+        let mut u = x[0];
+        for i in 1..r {
+            let v = x[i];
             let new_u = a.mul_add(u, -(b * v));
             let new_v = a.mul_add(v, b * u);
-            *prev = new_u;
-            *slot = new_v;
-            prev = slot;
+            x[i - 1] = new_u;
+            if i + 1 == r {
+                x[i] = new_v;
+            }
             u = new_v;
         }
         if r > 2 {
-            let mut i = r - 3;
             let mut v = x[r - 2];
-            loop {
+            for i in (0..=r - 3).rev() {
                 let u = x[i];
                 let new_u = a.mul_add(u, -(b * v));
                 let new_v = a.mul_add(v, b * u);
-                x[i] = new_u;
                 x[i + 1] = new_v;
                 v = new_u;
-                if i == 0 {
-                    break;
-                }
-                i -= 1;
             }
+            x[0] = v;
         }
         return;
     }
@@ -2120,10 +2194,10 @@ av_opus_rvv_silk_upsample_fir:
     li t0, 16384
     li t1, 32767
     li t4, -32768
-.Lav_opus_rvv_silk_fast_pair_check:
-    li t5, 2
+.Lav_opus_rvv_silk_fast_quad_check:
+    li t5, 4
     blt a4, t5, .Lav_opus_rvv_silk_fast_single_check
-.Lav_opus_rvv_silk_fast_pair:
+.Lav_opus_rvv_silk_fast_quad:
     vsetivli t3, 8, e32, m1, ta, ma
     add t5, a2, s0
     lbu t5, 0(t5)
@@ -2137,12 +2211,12 @@ av_opus_rvv_silk_upsample_fir:
     vsext.vf2 v3, v1
     vwmul.vv v4, v2, v3
     add s0, s0, a6
-.Lav_opus_rvv_silk_fast_pair_rem1:
-    blt s0, a5, .Lav_opus_rvv_silk_fast_pair_second
+.Lav_opus_rvv_silk_fast_quad_rem1:
+    blt s0, a5, .Lav_opus_rvv_silk_fast_quad_second
     sub s0, s0, a5
     addi s1, s1, 1
-    j .Lav_opus_rvv_silk_fast_pair_rem1
-.Lav_opus_rvv_silk_fast_pair_second:
+    j .Lav_opus_rvv_silk_fast_quad_rem1
+.Lav_opus_rvv_silk_fast_quad_second:
     add t5, a2, s0
     lbu t5, 0(t5)
     slli t6, t5, 4
@@ -2155,45 +2229,109 @@ av_opus_rvv_silk_upsample_fir:
     vsext.vf2 v3, v1
     vwmul.vv v8, v2, v3
     add s0, s0, a6
-.Lav_opus_rvv_silk_fast_pair_rem2:
-    blt s0, a5, .Lav_opus_rvv_silk_fast_pair_reduce
+.Lav_opus_rvv_silk_fast_quad_rem2:
+    blt s0, a5, .Lav_opus_rvv_silk_fast_quad_third
     sub s0, s0, a5
     addi s1, s1, 1
-    j .Lav_opus_rvv_silk_fast_pair_rem2
-.Lav_opus_rvv_silk_fast_pair_reduce:
+    j .Lav_opus_rvv_silk_fast_quad_rem2
+.Lav_opus_rvv_silk_fast_quad_third:
+    add t5, a2, s0
+    lbu t5, 0(t5)
+    slli t6, t5, 4
+    add t6, a1, t6
+    slli t5, s1, 1
+    add t5, a0, t5
+    vle16.v v0, (t5)
+    vle16.v v1, (t6)
+    vsext.vf2 v2, v0
+    vsext.vf2 v3, v1
+    vwmul.vv v12, v2, v3
+    add s0, s0, a6
+.Lav_opus_rvv_silk_fast_quad_rem3:
+    blt s0, a5, .Lav_opus_rvv_silk_fast_quad_fourth
+    sub s0, s0, a5
+    addi s1, s1, 1
+    j .Lav_opus_rvv_silk_fast_quad_rem3
+.Lav_opus_rvv_silk_fast_quad_fourth:
+    add t5, a2, s0
+    lbu t5, 0(t5)
+    slli t6, t5, 4
+    add t6, a1, t6
+    slli t5, s1, 1
+    add t5, a0, t5
+    vle16.v v0, (t5)
+    vle16.v v1, (t6)
+    vsext.vf2 v2, v0
+    vsext.vf2 v3, v1
+    vwmul.vv v16, v2, v3
+    add s0, s0, a6
+.Lav_opus_rvv_silk_fast_quad_rem4:
+    blt s0, a5, .Lav_opus_rvv_silk_fast_quad_reduce
+    sub s0, s0, a5
+    addi s1, s1, 1
+    j .Lav_opus_rvv_silk_fast_quad_rem4
+.Lav_opus_rvv_silk_fast_quad_reduce:
     vsetivli zero, 8, e64, m2, ta, ma
     vredsum.vs v6, v4, v30
     vredsum.vs v10, v8, v30
+    vredsum.vs v14, v12, v30
+    vredsum.vs v18, v16, v30
     vmv.x.s t2, v6
     vmv.x.s t3, v10
+    vmv.x.s t5, v14
+    vmv.x.s t6, v18
     add t2, t2, t0
     add t3, t3, t0
+    add t5, t5, t0
+    add t6, t6, t0
     srai t2, t2, 15
     srai t3, t3, 15
-    bgt t2, t1, .Lav_opus_rvv_silk_fast_pair_hi1
-    blt t2, t4, .Lav_opus_rvv_silk_fast_pair_lo1
-.Lav_opus_rvv_silk_fast_pair_store1:
-    bgt t3, t1, .Lav_opus_rvv_silk_fast_pair_hi2
-    blt t3, t4, .Lav_opus_rvv_silk_fast_pair_lo2
-.Lav_opus_rvv_silk_fast_pair_store2:
+    srai t5, t5, 15
+    srai t6, t6, 15
+    bgt t2, t1, .Lav_opus_rvv_silk_fast_quad_hi1
+    blt t2, t4, .Lav_opus_rvv_silk_fast_quad_lo1
+.Lav_opus_rvv_silk_fast_quad_store1:
+    bgt t3, t1, .Lav_opus_rvv_silk_fast_quad_hi2
+    blt t3, t4, .Lav_opus_rvv_silk_fast_quad_lo2
+.Lav_opus_rvv_silk_fast_quad_store2:
+    bgt t5, t1, .Lav_opus_rvv_silk_fast_quad_hi3
+    blt t5, t4, .Lav_opus_rvv_silk_fast_quad_lo3
+.Lav_opus_rvv_silk_fast_quad_store3:
+    bgt t6, t1, .Lav_opus_rvv_silk_fast_quad_hi4
+    blt t6, t4, .Lav_opus_rvv_silk_fast_quad_lo4
+.Lav_opus_rvv_silk_fast_quad_store4:
     sw t2, 0(a3)
     sw t3, 4(a3)
-    addi a3, a3, 8
-    addi a4, a4, -2
-    bnez a4, .Lav_opus_rvv_silk_fast_pair_check
+    sw t5, 8(a3)
+    sw t6, 12(a3)
+    addi a3, a3, 16
+    addi a4, a4, -4
+    bnez a4, .Lav_opus_rvv_silk_fast_quad_check
     j .Lav_opus_rvv_silk_done
-.Lav_opus_rvv_silk_fast_pair_hi1:
+.Lav_opus_rvv_silk_fast_quad_hi1:
     mv t2, t1
-    j .Lav_opus_rvv_silk_fast_pair_store1
-.Lav_opus_rvv_silk_fast_pair_lo1:
+    j .Lav_opus_rvv_silk_fast_quad_store1
+.Lav_opus_rvv_silk_fast_quad_lo1:
     mv t2, t4
-    j .Lav_opus_rvv_silk_fast_pair_store1
-.Lav_opus_rvv_silk_fast_pair_hi2:
+    j .Lav_opus_rvv_silk_fast_quad_store1
+.Lav_opus_rvv_silk_fast_quad_hi2:
     mv t3, t1
-    j .Lav_opus_rvv_silk_fast_pair_store2
-.Lav_opus_rvv_silk_fast_pair_lo2:
+    j .Lav_opus_rvv_silk_fast_quad_store2
+.Lav_opus_rvv_silk_fast_quad_lo2:
     mv t3, t4
-    j .Lav_opus_rvv_silk_fast_pair_store2
+    j .Lav_opus_rvv_silk_fast_quad_store2
+.Lav_opus_rvv_silk_fast_quad_hi3:
+    mv t5, t1
+    j .Lav_opus_rvv_silk_fast_quad_store3
+.Lav_opus_rvv_silk_fast_quad_lo3:
+    mv t5, t4
+    j .Lav_opus_rvv_silk_fast_quad_store3
+.Lav_opus_rvv_silk_fast_quad_hi4:
+    mv t6, t1
+    j .Lav_opus_rvv_silk_fast_quad_store4
+.Lav_opus_rvv_silk_fast_quad_lo4:
+    mv t6, t4
+    j .Lav_opus_rvv_silk_fast_quad_store4
 
 .Lav_opus_rvv_silk_fast_single_check:
     beqz a4, .Lav_opus_rvv_silk_done
@@ -2878,6 +3016,68 @@ av_opus_rvv_lpc_dot:
     ret
     .size av_opus_rvv_lpc_dot, .-av_opus_rvv_lpc_dot
 
+    .globl av_opus_rvv_scale_f32
+    .type av_opus_rvv_scale_f32, @function
+av_opus_rvv_scale_f32:
+.Lav_opus_rvv_scale_f32_loop:
+    beqz a1, .Lav_opus_rvv_scale_f32_done
+    vsetvli t0, a1, e32, m1, ta, ma
+    vle32.v v0, (a0)
+    vfmul.vf v0, v0, fa0
+    vse32.v v0, (a0)
+    slli t1, t0, 2
+    add a0, a0, t1
+    sub a1, a1, t0
+    j .Lav_opus_rvv_scale_f32_loop
+.Lav_opus_rvv_scale_f32_done:
+    ret
+    .size av_opus_rvv_scale_f32, .-av_opus_rvv_scale_f32
+
+    .globl av_opus_rvv_i16_to_f32_scale
+    .type av_opus_rvv_i16_to_f32_scale, @function
+av_opus_rvv_i16_to_f32_scale:
+.Lav_opus_rvv_i16_to_f32_loop:
+    beqz a2, .Lav_opus_rvv_i16_to_f32_done
+    vsetvli t0, a2, e32, m1, ta, ma
+    vle16.v v0, (a1)
+    vsext.vf2 v2, v0
+    vfcvt.f.x.v v2, v2
+    vfmul.vf v2, v2, fa0
+    vse32.v v2, (a0)
+    slli t1, t0, 1
+    add a1, a1, t1
+    slli t1, t0, 2
+    add a0, a0, t1
+    sub a2, a2, t0
+    j .Lav_opus_rvv_i16_to_f32_loop
+.Lav_opus_rvv_i16_to_f32_done:
+    ret
+    .size av_opus_rvv_i16_to_f32_scale, .-av_opus_rvv_i16_to_f32_scale
+
+    .globl av_opus_rvv_stereo_recombine
+    .type av_opus_rvv_stereo_recombine, @function
+av_opus_rvv_stereo_recombine:
+.Lav_opus_rvv_stereo_recombine_loop:
+    beqz a2, .Lav_opus_rvv_stereo_recombine_done
+    vsetvli t0, a2, e32, m1, ta, ma
+    vle32.v v0, (a0)
+    vle32.v v1, (a1)
+    vfmul.vf v2, v0, fa0
+    vfsub.vv v3, v2, v1
+    vfmul.vf v3, v3, fa1
+    vfadd.vv v4, v2, v1
+    vfmul.vf v4, v4, fa2
+    vse32.v v3, (a0)
+    vse32.v v4, (a1)
+    slli t1, t0, 2
+    add a0, a0, t1
+    add a1, a1, t1
+    sub a2, a2, t0
+    j .Lav_opus_rvv_stereo_recombine_loop
+.Lav_opus_rvv_stereo_recombine_done:
+    ret
+    .size av_opus_rvv_stereo_recombine, .-av_opus_rvv_stereo_recombine
+
     .option pop
     "#
 );
@@ -2889,6 +3089,16 @@ extern "C" {
     fn av_opus_rvv_fir8_dot(h: *const i32, c: *const i32, out: *mut i64);
     fn av_opus_rvv_fir8_dot_i16(h: *const i16, c: *const i16, out: *mut i64);
     fn av_opus_rvv_lpc_dot(z: *const i32, a: *const i32, len: usize, out: *mut i64);
+    fn av_opus_rvv_scale_f32(x: *mut f32, len: usize, scale: f32);
+    fn av_opus_rvv_i16_to_f32_scale(out: *mut f32, input: *const i16, len: usize, scale: f32);
+    fn av_opus_rvv_stereo_recombine(
+        left: *mut f32,
+        right: *mut f32,
+        len: usize,
+        mid: f32,
+        inv_el: f32,
+        inv_er: f32,
+    );
     fn av_opus_rvv_silk_upsample_fir(
         h_start: *const i16,
         coefficients: *const i16,

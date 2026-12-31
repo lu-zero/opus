@@ -73,7 +73,6 @@ pub struct BandContext<'a, 'b, 'c> {
     pub total8: i32,
     pub balance: i32,
     pub seed: u32,
-    pub fold: [Vec<f32>; 2],
     pub masks: [[u32; 21]; 2],
     pub source: usize,
     pub may_move: bool,
@@ -649,14 +648,15 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
         };
         let off = (pc >> 1) - if stereo && n == 2 { 16 } else { 4 };
         let d = 2 * n as i32 - 1 - if stereo && n == 2 { 1 } else { 0 };
-        let qb = 64.min(*budget - pc - 32).min((*budget + d * off) / d);
-        let qn = if qb < 4 {
-            1
+        let qb_num = *budget + d * off;
+        let qb_by_d = if qb_num >= 0 {
+            crate::range::div_small(qb_num as u32, d as u32) as i32
         } else {
-            const VALUES: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048];
-            let value = VALUES[(qb % 8) as usize] >> (14 - (qb >> 3));
-            (((value + 1) >> 1) * 2).max(2)
+            qb_num / d
         };
+        let qb = 64.min(*budget - pc - 32).min(qb_by_d);
+        const QN_TABLE: [i32; 65] = make_qn_table();
+        let qn = if qb < 4 { 1 } else { QN_TABLE[qb as usize] };
         let qn = if stereo && band >= self.intensity {
             1
         } else {
@@ -671,7 +671,7 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             } else {
                 self.rd.decode_triangular(qn as u32)
             };
-            ((k as i32 * 16384) / qn, false)
+            (crate::range::div_small(k * 16384, qn as u32) as i32, false)
         } else if stereo {
             let inv = if *budget > 16 && *remaining > 16 {
                 let inv = self.rd.decode_bit(2) != 0;
@@ -925,39 +925,55 @@ impl<'a, 'b, 'c> BandContext<'a, 'b, 'c> {
             );
         }
         let norm = sqrt_n(n);
-        for j in 0..n {
-            fold_out[j] = left_out[j] * norm;
-        }
         let mut xy = 0.0f32;
         let mut yy = 0.0f32;
         for j in 0..n {
             let x = left_out[j];
             let y = right_out[j];
+            fold_out[j] = x * norm;
             xy += x * y;
             yy += y * y;
         }
-        let el = angle.mid * angle.mid + yy - 2.0 * angle.mid * xy;
-        let er = angle.mid * angle.mid + yy + 2.0 * angle.mid * xy;
+        let mid = angle.mid;
+        let el = mid * mid + yy - 2.0 * mid * xy;
+        let er = mid * mid + yy + 2.0 * mid * xy;
         if el < 0.0006 || er < 0.0006 {
             // The mid-only fallback is the stable limit of the two equations.
             right_out[..n].copy_from_slice(&left_out[..n]);
+            if angle.inv {
+                for j in 0..n {
+                    right_out[j] = -right_out[j];
+                }
+            }
         } else {
             let inv_el = 1.0f32 / el.sqrt();
-            let inv_er = 1.0f32 / er.sqrt();
-            for j in 0..n {
-                let xj = left_out[j];
-                let yj = right_out[j];
-                left_out[j] = (angle.mid * xj - yj) * inv_el;
-                right_out[j] = (angle.mid * xj + yj) * inv_er;
+            let mut inv_er = 1.0f32 / er.sqrt();
+            if angle.inv {
+                inv_er = -inv_er;
             }
-        }
-        if angle.inv {
-            for j in 0..n {
-                right_out[j] = -right_out[j];
-            }
+            crate::simd::stereo_recombine(
+                &mut left_out[..n],
+                &mut right_out[..n],
+                mid,
+                inv_el,
+                inv_er,
+            );
         }
         xmask | ymask
     }
+}
+
+const fn make_qn_table() -> [i32; 65] {
+    const VALUES: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048];
+    let mut table = [1i32; 65];
+    let mut qb = 4usize;
+    while qb <= 64 {
+        let value = VALUES[qb % 8] >> (14 - (qb >> 3));
+        let qn = ((value + 1) >> 1) * 2;
+        table[qb] = if qn < 2 { 2 } else { qn };
+        qb += 1;
+    }
+    table
 }
 
 fn theta_delta_table() -> &'static [i32] {
@@ -989,7 +1005,7 @@ impl CostList {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn cost_at(&self, q: usize) -> i32 {
         if q == 0 {
             0
@@ -1001,23 +1017,51 @@ impl CostList {
         }
     }
 
+    #[inline]
     fn choose(&self, budget: i32) -> usize {
-        let qmax = self.len() - 1;
-        if qmax == 0 {
-            return 0;
-        }
-        let mut hi = qmax;
-        for q in 1..=qmax {
-            if self.cost_at(q) >= budget {
-                hi = q;
-                break;
+        match self {
+            CostList::Normal(list) => {
+                let qmax = list.len() - 1;
+                if qmax == 0 {
+                    return 0;
+                }
+                let mut hi = qmax;
+                for q in 1..=qmax {
+                    if list[q] as i32 + 1 >= budget {
+                        hi = q;
+                        break;
+                    }
+                }
+                let lo = hi - 1;
+                let cost_lo = if lo == 0 { 0 } else { list[lo] as i32 + 1 };
+                let cost_hi = list[hi] as i32 + 1;
+                if budget - cost_lo <= cost_hi - budget {
+                    lo
+                } else {
+                    hi
+                }
             }
-        }
-        let lo = hi - 1;
-        if budget - self.cost_at(lo) <= self.cost_at(hi) - budget {
-            lo
-        } else {
-            hi
+            CostList::Extra(list) => {
+                let qmax = list.len() - 1;
+                if qmax == 0 {
+                    return 0;
+                }
+                let mut hi = qmax;
+                for q in 1..=qmax {
+                    if list[q] >= budget {
+                        hi = q;
+                        break;
+                    }
+                }
+                let lo = hi - 1;
+                let cost_lo = if lo == 0 { 0 } else { list[lo] };
+                let cost_hi = list[hi];
+                if budget - cost_lo <= cost_hi - budget {
+                    lo
+                } else {
+                    hi
+                }
+            }
         }
     }
 }
@@ -1102,18 +1146,23 @@ fn haar(x: &mut [f32], size: usize, stride: usize) {
     if stride == 0 || size < 2 {
         return;
     }
+    debug_assert!(size * stride <= x.len());
     let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let ptr = x.as_mut_ptr();
+    let half = size / 2;
+    let step = 2 * stride;
     for o in 0..stride {
-        for j in 0..size / 2 {
-            let a = stride * 2 * j + o;
-            let b = stride * (2 * j + 1) + o;
-            if b >= x.len() {
-                continue;
+        let mut a = o;
+        let mut b = o + stride;
+        for _ in 0..half {
+            unsafe {
+                let u = *ptr.add(a);
+                let v = *ptr.add(b);
+                *ptr.add(a) = (u + v) * inv_sqrt2;
+                *ptr.add(b) = (u - v) * inv_sqrt2;
             }
-            let u = x[a];
-            let v = x[b];
-            x[a] = (u + v) * inv_sqrt2;
-            x[b] = (u - v) * inv_sqrt2;
+            a += step;
+            b += step;
         }
     }
 }
@@ -1136,10 +1185,12 @@ fn reorder(x: &mut [f32], stride: usize, run: usize, special_order: bool, forwar
     if stride == 0 || run == 0 || stride * run != x.len() || x.len() > PVQ_MAX_N {
         return;
     }
-    let mut old = [0.0f32; PVQ_MAX_N];
     let len = x.len().min(PVQ_MAX_N);
-    old[..len].copy_from_slice(&x[..len]);
-    let old_ptr = old.as_ptr();
+    let mut old = std::mem::MaybeUninit::<[f32; PVQ_MAX_N]>::uninit();
+    unsafe {
+        std::ptr::copy_nonoverlapping(x.as_ptr(), old.as_mut_ptr() as *mut f32, len);
+    }
+    let old_ptr = old.as_ptr() as *const f32;
     let x_ptr = x.as_mut_ptr();
     if forward {
         for s in 0..stride {
@@ -1175,41 +1226,6 @@ fn reorder(x: &mut [f32], stride: usize, run: usize, special_order: bool, forwar
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn decode_bands(
-    rd: &mut RangeDecoder,
-    allocation: &Allocation,
-    lm: usize,
-    channels: usize,
-    start: usize,
-    end: usize,
-    transient: bool,
-    spread: usize,
-    tf_change: [i32; 21],
-    total8: i32,
-    phase_inversion_disabled: bool,
-    seed: u32,
-) -> ([Vec<f32>; 2], [[u32; 21]; 2], u32) {
-    decode_bands_impl(
-        rd,
-        allocation,
-        lm,
-        channels,
-        start,
-        end,
-        transient,
-        spread,
-        tf_change,
-        total8,
-        phase_inversion_disabled,
-        seed,
-        None,
-        0,
-        [0; 21],
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
     rd: &'a mut RangeDecoder<'b>,
     allocation: &Allocation,
@@ -1227,9 +1243,29 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
     x_total: i32,
     x_bits: [i32; 21],
     extra: bool,
-) -> ([Vec<f32>; 2], [[u32; 21]; 2], u32) {
+    spectrum: &mut [Vec<f32>; 2],
+    fold: &mut [Vec<f32>; 2],
+) -> ([[u32; 21]; 2], u32) {
     let m = 1usize << lm;
     let blocks = if transient { m } else { 1 };
+    let spectrum_len = if extra { 240 * m } else { 120 * m };
+    for c in 0..2 {
+        if spectrum[c].len() != spectrum_len {
+            spectrum[c].resize(spectrum_len, 0.0);
+        }
+        if extra {
+            let coded_end = ((100 + 10 * end) * m).min(spectrum_len);
+            spectrum[c][coded_end..].fill(0.0);
+        } else {
+            let coded_start = (BAND_EDGES[start] * m).min(spectrum_len);
+            let coded_end = (BAND_EDGES[end] * m).min(spectrum_len);
+            spectrum[c][..coded_start].fill(0.0);
+            spectrum[c][coded_end..].fill(0.0);
+        }
+        if fold[c].len() < spectrum_len {
+            fold[c].resize(spectrum_len, 0.0);
+        }
+    }
     let mut ctx = BandContext {
         rd,
         lm,
@@ -1245,10 +1281,6 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
         total8,
         balance: allocation.balance,
         seed,
-        fold: [
-            vec![0.0; if extra { 240 * m } else { 120 * m }],
-            vec![0.0; if extra { 240 * m } else { 120 * m }],
-        ],
         masks: [[0; 21]; 2],
         source: 0,
         may_move: true,
@@ -1262,9 +1294,6 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
         extra,
         pvq_scratch: [0; PVQ_MAX_N],
     };
-    let spectrum_len = if extra { 240 * m } else { 120 * m };
-    let mut spectrum: [Vec<f32>; 2] = [vec![0.0; spectrum_len], vec![0.0; spectrum_len]];
-    let mut folding_buf = [[0.0f32; PVQ_MAX_N]; 2];
     let mut fold_scratch = [0.0f32; PVQ_MAX_N];
 
     for i in start..end {
@@ -1287,6 +1316,7 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
             0
         };
         let p = ctx.position(i);
+        let band_at = p;
         if (p >= n || i == start + 1) && (ctx.may_move || ctx.source == 0) {
             ctx.source = i;
         }
@@ -1301,25 +1331,26 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                     if c == 1 && !ctx.dual {
                         continue;
                     }
-                    if n1 <= ctx.fold[c].len() && n2 <= ctx.fold[c].len() {
-                        ctx.fold[c].copy_within(from..n1, n1);
+                    if n1 <= fold[c].len() && n2 <= fold[c].len() {
+                        fold[c].copy_within(from..n1, n1);
                     }
                 }
             }
         }
 
         let mut folding_has = [false, false];
+        let mut fold_from = 0usize;
         let mut fills = [0u32; 2];
         let folding_enabled =
             ctx.source > 0 && (ctx.spread != 3 || ctx.blocks > 1 || ctx.tf_change[i] < 0);
         if folding_enabled {
-            let from = ctx.position(ctx.source).saturating_sub(n);
+            fold_from = ctx.position(ctx.source).saturating_sub(n);
             let mut first = ctx.source.saturating_sub(1).max(start);
-            while first > start && ctx.position(first) > from {
+            while first > start && ctx.position(first) > fold_from {
                 first -= 1;
             }
             let mut last = ctx.source;
-            while last < i && ctx.position(last) < from + n {
+            while last < i && ctx.position(last) < fold_from + n {
                 last += 1;
             }
             for c in 0..channels {
@@ -1328,8 +1359,7 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                     fill |= ctx.masks[c][mask_band];
                 }
                 fills[c] = fill;
-                if from + n <= ctx.fold[c].len() {
-                    folding_buf[c][..n].copy_from_slice(&ctx.fold[c][from..from + n]);
+                if fold_from + n <= fold[c].len() {
                     folding_has[c] = true;
                 }
             }
@@ -1342,15 +1372,9 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
             fills = [all, all];
         }
 
-        if ctx.dual && i == ctx.intensity {
+        let dual_blend = ctx.dual && i == ctx.intensity;
+        if dual_blend {
             ctx.dual = false;
-            let upto = ctx
-                .position(i)
-                .min(ctx.fold[0].len())
-                .min(ctx.fold[1].len());
-            for j in 0..upto {
-                ctx.fold[0][j] = 0.5 * (ctx.fold[0][j] + ctx.fold[1][j]);
-            }
         }
 
         let mut xb = 0i32;
@@ -1386,18 +1410,18 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                     1.0,
                     fills[c],
                     if folding_has[c] {
-                        Some(&folding_buf[c][..n])
+                        Some(&fold[c][fold_from..fold_from + n])
                     } else {
                         None
                     },
                     dest,
                     &mut remaining,
                 );
-                let at = ctx.position(i);
-                if i + 1 != end && at + n <= ctx.fold[c].len() {
+                let at = band_at;
+                if i + 1 != end && at + n <= fold[c].len() {
                     let norm = sqrt_n(n);
                     for j in 0..n {
-                        ctx.fold[c][at + j] = dest[j] * norm;
+                        fold[c][at + j] = dest[j] * norm;
                     }
                 }
                 ctx.masks[c][i] = mask;
@@ -1415,7 +1439,7 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                 ctx.blocks,
                 both_fill,
                 if folding_has[0] {
-                    Some(&folding_buf[0][..n])
+                    Some(&fold[0][fold_from..fold_from + n])
                 } else {
                     None
                 },
@@ -1424,9 +1448,9 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                 &mut fold_scratch[..n],
                 &mut remaining,
             );
-            let fold_at = ctx.position(i);
-            if i + 1 != end && fold_at + n <= ctx.fold[0].len() {
-                ctx.fold[0][fold_at..fold_at + n].copy_from_slice(&fold_scratch[..n]);
+            let fold_at = band_at;
+            if i + 1 != end && fold_at + n <= fold[0].len() {
+                fold[0][fold_at..fold_at + n].copy_from_slice(&fold_scratch[..n]);
             }
             ctx.masks[0][i] = mask;
             ctx.masks[1][i] = mask;
@@ -1442,27 +1466,33 @@ pub(crate) fn decode_bands_impl<'a, 'b, 'c>(
                 1.0,
                 fills[0],
                 if folding_has[0] {
-                    Some(&folding_buf[0][..n])
+                    Some(&fold[0][fold_from..fold_from + n])
                 } else {
                     None
                 },
                 dest,
                 &mut remaining,
             );
-            let at = ctx.position(i);
-            if i + 1 != end && at + n <= ctx.fold[0].len() {
+            let at = band_at;
+            if i + 1 != end && at + n <= fold[0].len() {
                 let norm = sqrt_n(n);
                 for j in 0..n {
-                    ctx.fold[0][at + j] = dest[j] * norm;
+                    fold[0][at + j] = dest[j] * norm;
                 }
             }
             ctx.masks[0][i] = mask;
             ctx.masks[1][i] = mask;
+        }
+        if dual_blend {
+            let upto = band_at.min(fold[0].len()).min(fold[1].len());
+            for j in 0..upto {
+                fold[0][j] = 0.5 * (fold[0][j] + fold[1][j]);
+            }
         }
         ctx.balance += ctx.pulse_bits[i] + t;
         ctx.may_move = b > 8 * n as i32;
         b = 0;
         let _ = b;
     }
-    (spectrum, ctx.masks, ctx.seed)
+    (ctx.masks, ctx.seed)
 }

@@ -667,44 +667,63 @@ fn fft_iter(input: &[Complex], n: usize, output: &mut [Complex], trig: &MdctTrig
         fft_direct(input, n, output, trig);
         return;
     };
-    for (new_index, old_index) in plan.perm.iter().enumerate() {
-        output[new_index] = input[*old_index as usize];
+    let src_ptr = input.as_ptr();
+    let dst_ptr = output.as_mut_ptr();
+    for (new_index, &old_index) in plan.perm.iter().enumerate() {
+        unsafe {
+            *dst_ptr.add(new_index) = *src_ptr.add(old_index as usize);
+        }
     }
     if plan.factors.is_empty() {
         return;
     }
     // First stage (m = 1): direct small DFT per contiguous block, no twiddles.
     let first_r = *plan.factors.last().unwrap() as usize;
+    let out_ptr = output.as_mut_ptr();
     for base in (0..n).step_by(first_r) {
-        let block = &mut output[base..base + first_r];
-        match first_r {
-            2 => {
-                let a = block[0];
-                let b = block[1];
-                block[0] = a.add(b);
-                block[1] = a.sub(b);
-            }
-            3 => {
-                let d = dft3(block[0], block[1], block[2]);
-                block[..3].copy_from_slice(&d);
-            }
-            4 => {
-                let y0 = block[0];
-                let y1 = block[1];
-                let y2 = block[2];
-                let y3 = block[3];
-                let a = y0.add(y2);
-                let b = y0.sub(y2);
-                let c = y1.add(y3);
-                let d = y1.sub(y3);
-                block[0] = a.add(c);
-                block[1] = Complex::new(b.re + d.im, b.im - d.re);
-                block[2] = a.sub(c);
-                block[3] = Complex::new(b.re - d.im, b.im + d.re);
-            }
-            _ => {
-                let d = dft5(block[0], block[1], block[2], block[3], block[4]);
-                block[..5].copy_from_slice(&d);
+        unsafe {
+            let block = out_ptr.add(base);
+            match first_r {
+                2 => {
+                    let a = *block;
+                    let b = *block.add(1);
+                    *block = a.add(b);
+                    *block.add(1) = a.sub(b);
+                }
+                3 => {
+                    let d = dft3(*block, *block.add(1), *block.add(2));
+                    *block = d[0];
+                    *block.add(1) = d[1];
+                    *block.add(2) = d[2];
+                }
+                4 => {
+                    let y0 = *block;
+                    let y1 = *block.add(1);
+                    let y2 = *block.add(2);
+                    let y3 = *block.add(3);
+                    let a = y0.add(y2);
+                    let b = y0.sub(y2);
+                    let c = y1.add(y3);
+                    let d = y1.sub(y3);
+                    *block = a.add(c);
+                    *block.add(1) = Complex::new(b.re + d.im, b.im - d.re);
+                    *block.add(2) = a.sub(c);
+                    *block.add(3) = Complex::new(b.re - d.im, b.im + d.re);
+                }
+                _ => {
+                    let d = dft5(
+                        *block,
+                        *block.add(1),
+                        *block.add(2),
+                        *block.add(3),
+                        *block.add(4),
+                    );
+                    *block = d[0];
+                    *block.add(1) = d[1];
+                    *block.add(2) = d[2];
+                    *block.add(3) = d[3];
+                    *block.add(4) = d[4];
+                }
             }
         }
     }
@@ -1717,42 +1736,47 @@ pub fn synthesize(
     if d == 1 {
         if output_channels == 2 && duplicate_mono {
             let mut m0 = state.deemphasis[0];
-            let h0 = &state.history[0];
-            let len0 = state.history_len[0];
+            let h0 = unsafe { state.history[0].as_ptr().add(state.history_len[0]) };
+            let out_ptr = out.as_mut_ptr();
             for n in 0..frame_samples {
-                let v0 = h0[len0 + n] + m0;
+                let v0 = unsafe { *h0.add(n) } + m0;
                 m0 = DEEMPHASIS * v0;
                 let sample = v0 / 32768.0;
-                out[2 * n] += sample;
-                out[2 * n + 1] += sample;
+                unsafe {
+                    *out_ptr.add(2 * n) += sample;
+                    *out_ptr.add(2 * n + 1) += sample;
+                }
             }
             state.deemphasis[0] = m0;
             state.deemphasis[1] = m0;
         } else if output_channels == 2 {
             let mut m0 = state.deemphasis[0];
             let mut m1 = state.deemphasis[1];
-            let h0 = &state.history[0];
-            let h1 = &state.history[1];
-            let len0 = state.history_len[0];
-            let len1 = state.history_len[1];
+            let h0 = unsafe { state.history[0].as_ptr().add(state.history_len[0]) };
+            let h1 = unsafe { state.history[1].as_ptr().add(state.history_len[1]) };
+            let out_ptr = out.as_mut_ptr();
             for n in 0..frame_samples {
-                let v0 = h0[len0 + n] + m0;
-                let v1 = h1[len1 + n] + m1;
+                let v0 = unsafe { *h0.add(n) } + m0;
+                let v1 = unsafe { *h1.add(n) } + m1;
                 m0 = DEEMPHASIS * v0;
                 m1 = DEEMPHASIS * v1;
-                out[2 * n] += v0 / 32768.0;
-                out[2 * n + 1] += v1 / 32768.0;
+                unsafe {
+                    *out_ptr.add(2 * n) += v0 / 32768.0;
+                    *out_ptr.add(2 * n + 1) += v1 / 32768.0;
+                }
             }
             state.deemphasis[0] = m0;
             state.deemphasis[1] = m1;
         } else {
             let mut m0 = state.deemphasis[0];
-            let h0 = &state.history[0];
-            let len0 = state.history_len[0];
+            let h0 = unsafe { state.history[0].as_ptr().add(state.history_len[0]) };
+            let out_ptr = out.as_mut_ptr();
             for n in 0..frame_samples {
-                let v0 = h0[len0 + n] + m0;
+                let v0 = unsafe { *h0.add(n) } + m0;
                 m0 = DEEMPHASIS * v0;
-                out[n] += v0 / 32768.0;
+                unsafe {
+                    *out_ptr.add(n) += v0 / 32768.0;
+                }
             }
             state.deemphasis[0] = m0;
         }

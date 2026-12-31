@@ -21,6 +21,10 @@
   V(n,k), cached band/angle tables, compile-time SILK ICDF tables, SILK
   synthesis/resampler buffer reuse, and two-output interleaving in the RVV
   SILK upsampler.
+- Further CELT/SILK performance work: persistent spectrum/fold buffers in the
+  CELT decoder, in-place stereo recombination (RVV kernel), u64::isqrt,
+  extended magic-division tables, RVV scale_f32/i16_to_f32_scale kernels,
+  four-output RVV SILK upsampler, and unchecked inner loops in synthesis.
 - Fixed POWER9/NEON kernel edge cases found in audit: i16 FIR pair-sum
   overflow with -32768 coefficients, post-filter vector dispatch for periods
   below 6, VSX FFT zero-twiddle handling for non-finite/signed-zero inputs,

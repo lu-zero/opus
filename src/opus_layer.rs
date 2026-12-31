@@ -879,9 +879,11 @@ impl OpusDecoder {
                 params.frame_size_48k,
                 &mut silk_out,
             )?;
-            for i in 0..n_out_frame * channels {
-                out[i] = silk_out[i] as f32 / 32768.0;
-            }
+            crate::simd::i16_to_f32_scale(
+                &mut out[..n_out_frame * channels],
+                &silk_out[..n_out_frame * channels],
+                1.0 / 32768.0,
+            );
             self.silk_scratch = silk_out;
         }
 
@@ -1029,9 +1031,11 @@ impl OpusDecoder {
                 params.frame_size_48k,
                 &mut silk_out,
             )?;
-            for i in 0..n_out_frame * channels {
-                out[i] = silk_out[i] as f32 / 32768.0;
-            }
+            crate::simd::i16_to_f32_scale(
+                &mut out[..n_out_frame * channels],
+                &silk_out[..n_out_frame * channels],
+                1.0 / 32768.0,
+            );
             self.silk_scratch = silk_out;
         }
 
