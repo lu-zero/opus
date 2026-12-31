@@ -71,6 +71,17 @@ For performance measurements, build the benchmark with the opt-in
 cargo build --profile release-opt --example bench_packets
 ```
 
+The POWER9 SIMD path is nightly-only and enabled with the `power9` Cargo
+feature:
+
+```sh
+cargo test --features power9
+cargo build --profile release-opt --example bench_packets --features power9
+```
+
+Stable builds and non-PowerPC targets continue to use the scalar fallback
+where no baseline SIMD is available.
+
 The optional real-weight neural test runs when `OPUS_NEURAL_WEIGHTS` points
 to a reference `DNNw` weight file:
 

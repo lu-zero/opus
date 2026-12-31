@@ -19,6 +19,17 @@ is available (default `release` is left untouched):
 cargo build --profile release-opt --example bench_packets
 ```
 
+The POWER9 SIMD path is nightly-only and enabled with the `power9` Cargo
+feature:
+
+```sh
+cargo test --features power9
+cargo build --profile release-opt --example bench_packets --features power9
+```
+
+Stable builds and non-PowerPC targets continue to use the scalar fallback
+where no baseline SIMD is available.
+
 Tests that need the external neural weights are skipped unless the environment
 variable is set:
 

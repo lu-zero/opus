@@ -75,7 +75,52 @@ fn main() {
             c[k] = ((xorshift(&mut state) % 40000) as i32) - 4000;
         }
         assert_eq!(simd::fir8_dot_scalar(&h, &c), simd::fir8_dot(&h, &c));
+        #[cfg(target_arch = "riscv64")]
+        if simd::rvv_available() {
+            let mut out = 0i64;
+            unsafe { simd::fir8_dot_rvv(h.as_ptr(), c.as_ptr(), &mut out) };
+            assert_eq!(simd::fir8_dot_scalar(&h, &c), out);
+        }
         cases += 1;
+    }
+
+    for _ in 0..256 {
+        let mut h = [0i16; 8];
+        let mut c = [0i16; 8];
+        for k in 0..8 {
+            h[k] = (xorshift(&mut state) >> 16) as i16;
+            c[k] = ((xorshift(&mut state) % 60000) as i32 - 30000) as i16;
+        }
+        assert_eq!(
+            simd::fir8_dot_i16_scalar(&h, &c),
+            simd::fir8_dot_i16(&h, &c)
+        );
+        #[cfg(target_arch = "riscv64")]
+        if simd::rvv_available() {
+            let mut out = 0i64;
+            unsafe { simd::fir8_dot_i16_rvv(h.as_ptr(), c.as_ptr(), &mut out) };
+            assert_eq!(simd::fir8_dot_i16_scalar(&h, &c), out);
+        }
+        cases += 1;
+    }
+
+    // SILK LPC dot product, including lengths that leave partial RVV chunks.
+    for &len in &[1usize, 2, 3, 4, 5, 7, 8, 9, 10, 11, 15, 16, 17, 31, 32, 33] {
+        for _ in 0..8 {
+            let z: Vec<i32> = (0..len)
+                .map(|_| (xorshift(&mut state) as i32) >> 8)
+                .collect();
+            let a: Vec<i32> = (0..len)
+                .map(|_| ((xorshift(&mut state) % 65535) as i32) - 32767)
+                .collect();
+            let seed = (xorshift(&mut state) as i32) >> 16;
+            assert_eq!(
+                simd::silk_lpc_dot_scalar(&z, &a, seed),
+                simd::silk_lpc_dot(&z, &a, seed),
+                "lpc len={len}"
+            );
+            cases += 1;
+        }
     }
 
     // postfilter constant-tap loop

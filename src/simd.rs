@@ -43,6 +43,22 @@ pub fn rvv_available() -> bool {
     false
 }
 
+/// Whether PowerPC VSX is available at runtime.
+///
+/// The nightly-only POWER9 path uses stdarch's runtime feature detection;
+/// stable builds return false and use the scalar fallback.
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+pub fn power9_available() -> bool {
+    std::arch::is_powerpc_feature_detected!("power9")
+}
+
+/// Whether PowerPC VSX is available at runtime (false off powerpc64 and in
+/// stable builds).
+#[cfg(not(all(target_arch = "powerpc64", feature = "power9")))]
+pub fn power9_available() -> bool {
+    false
+}
+
 /// Fast, deterministic `2^x` approximation with a degree-7 minimax-style
 /// Taylor polynomial on the fractional part (max relative error about 1.4e-6).
 #[inline]
@@ -101,6 +117,9 @@ pub fn silk_lpc_dot(z: &[i32], a: &[i32], seed: i32) -> i32 {
             return seed.wrapping_add(sum as i32);
         }
     }
+    // On POWER9 the VSX kernel is bit-exact but slower than this short
+    // scalar loop for the supported LPC orders (10 and 16), so production
+    // dispatch stays scalar there; the kernel remains available and tested.
     silk_lpc_dot_scalar(z, a, seed)
 }
 
@@ -173,6 +192,32 @@ pub fn silk_upsample_fir(
     n_out: usize,
     out: &mut Vec<i32>,
 ) {
+    if n_out > 0 {
+        assert!(fo > 0, "silk_upsample_fir requires fo > 0");
+        assert!(
+            fo <= frac_table.len(),
+            "silk_upsample_fir requires fo <= frac_table.len()"
+        );
+        assert!(base >= 8, "silk_upsample_fir requires base >= 8");
+        let last_numerator = (n_out - 1)
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(fs))
+            .expect("silk_upsample_fir index overflow");
+        let j_max = last_numerator / fo;
+        let end = base
+            .checked_add(j_max)
+            .expect("silk_upsample_fir index overflow");
+        assert!(
+            end <= h.len(),
+            "silk_upsample_fir history slice out of bounds"
+        );
+        for &f in &frac_table[..fo] {
+            assert!(
+                (f as usize) < coefficients.len(),
+                "silk_upsample_fir coefficient index out of range"
+            );
+        }
+    }
     #[cfg(target_arch = "aarch64")]
     {
         unsafe {
@@ -189,7 +234,25 @@ pub fn silk_upsample_fir(
             silk_upsample_fir_scalar(h, base, coefficients, frac_table, fo, fs, n_out, out);
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    {
+        if power9_available() {
+            unsafe {
+                silk_upsample_fir_vsx(h, base, coefficients, frac_table, fo, fs, n_out, out);
+            }
+        } else {
+            silk_upsample_fir_scalar(h, base, coefficients, frac_table, fo, fs, n_out, out);
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", not(feature = "power9")))]
+    {
+        silk_upsample_fir_scalar(h, base, coefficients, frac_table, fo, fs, n_out, out);
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
+    )))]
     {
         silk_upsample_fir_scalar(h, base, coefficients, frac_table, fo, fs, n_out, out);
     }
@@ -315,6 +378,12 @@ pub fn overlap_add_scalar(
 /// CELT overlap-add/TDAC step, dispatching to NEON where available.
 #[inline]
 pub fn overlap_add(hist: &mut [f32], base: usize, tails: &[f32], w: &[f32; 120], count: usize) {
+    assert!(count <= 60, "overlap_add requires count <= 60");
+    assert!(tails.len() >= count, "overlap_add tails shorter than count");
+    if count > 0 {
+        let end = base.checked_add(120).expect("overlap_add base overflow");
+        assert!(end <= hist.len(), "overlap_add history slice out of bounds");
+    }
     #[cfg(target_arch = "aarch64")]
     {
         unsafe {
@@ -331,7 +400,25 @@ pub fn overlap_add(hist: &mut [f32], base: usize, tails: &[f32], w: &[f32; 120],
             overlap_add_scalar(hist, base, tails, w, count);
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    {
+        if power9_available() {
+            unsafe {
+                overlap_add_vsx(hist, base, tails, w, count);
+            }
+        } else {
+            overlap_add_scalar(hist, base, tails, w, count);
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", not(feature = "power9")))]
+    {
+        overlap_add_scalar(hist, base, tails, w, count);
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
+    )))]
     {
         overlap_add_scalar(hist, base, tails, w, count);
     }
@@ -481,15 +568,29 @@ pub fn postfilter_comb_add(
     g1: f32,
     g2: f32,
 ) {
+    assert!(period >= 2, "postfilter_comb_add requires period >= 2");
+    assert!(
+        start
+            >= period
+                .checked_add(2)
+                .expect("postfilter_comb_add period overflow"),
+        "postfilter_comb_add requires start >= period + 2"
+    );
+    assert!(start <= end, "postfilter_comb_add requires start <= end");
+    assert!(end <= x.len(), "postfilter_comb_add end out of bounds");
     #[cfg(target_arch = "aarch64")]
     {
-        unsafe {
-            postfilter_comb_add_neon(x, start, end, period, gain, g0, g1, g2);
+        if period >= 4 {
+            unsafe {
+                postfilter_comb_add_neon(x, start, end, period, gain, g0, g1, g2);
+            }
+        } else {
+            postfilter_comb_add_scalar(x, start, end, period, gain, g0, g1, g2);
         }
     }
     #[cfg(target_arch = "riscv64")]
     {
-        if rvv_available() {
+        if rvv_available() && period >= 4 {
             unsafe {
                 postfilter_comb_add_rvv(x, start, end, period, gain, g0, g1, g2);
             }
@@ -497,7 +598,25 @@ pub fn postfilter_comb_add(
             postfilter_comb_add_scalar(x, start, end, period, gain, g0, g1, g2);
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    {
+        if power9_available() && period >= 4 {
+            unsafe {
+                postfilter_comb_add_vsx(x, start, end, period, gain, g0, g1, g2);
+            }
+        } else {
+            postfilter_comb_add_scalar(x, start, end, period, gain, g0, g1, g2);
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", not(feature = "power9")))]
+    {
+        postfilter_comb_add_scalar(x, start, end, period, gain, g0, g1, g2);
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
+    )))]
     {
         postfilter_comb_add_scalar(x, start, end, period, gain, g0, g1, g2);
     }
@@ -530,7 +649,25 @@ pub fn pvq_scale(input: &[i32], scale: f32, out: &mut [f32]) {
             pvq_scale_scalar(input, scale, out);
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    {
+        if power9_available() {
+            unsafe {
+                pvq_scale_vsx(input, scale, out);
+            }
+        } else {
+            pvq_scale_scalar(input, scale, out);
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", not(feature = "power9")))]
+    {
+        pvq_scale_scalar(input, scale, out);
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
+    )))]
     {
         pvq_scale_scalar(input, scale, out);
     }
@@ -620,7 +757,25 @@ pub fn pvq_rotate_pass(x: &mut [f32], stride: usize, a: f32, b: f32) {
             pvq_rotate_pass_scalar(x, stride, a, b);
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    {
+        if power9_available() && stride >= 4 {
+            unsafe {
+                pvq_rotate_pass_vsx(x, stride, a, b);
+            }
+        } else {
+            pvq_rotate_pass_scalar(x, stride, a, b);
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", not(feature = "power9")))]
+    {
+        pvq_rotate_pass_scalar(x, stride, a, b);
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
+    )))]
     {
         pvq_rotate_pass_scalar(x, stride, a, b);
     }
@@ -683,10 +838,59 @@ pub fn postfilter_crossfade_add(
     tg2: f32,
     window_sq: &[f32; 120],
 ) {
+    assert!(
+        from_period >= 2,
+        "postfilter_crossfade_add requires from_period >= 2"
+    );
+    assert!(
+        to_period >= 2,
+        "postfilter_crossfade_add requires to_period >= 2"
+    );
+    let min_start = from_period
+        .max(to_period)
+        .checked_add(2)
+        .expect("postfilter_crossfade_add period overflow");
+    assert!(
+        start >= min_start,
+        "postfilter_crossfade_add requires start >= max(from_period, to_period) + 2"
+    );
+    assert!(
+        start <= end,
+        "postfilter_crossfade_add requires start <= end"
+    );
+    assert!(end <= x.len(), "postfilter_crossfade_add end out of bounds");
+    assert!(
+        local_base <= start,
+        "postfilter_crossfade_add requires local_base <= start"
+    );
+    assert!(
+        end - local_base <= window_sq.len(),
+        "postfilter_crossfade_add window out of bounds"
+    );
     #[cfg(target_arch = "aarch64")]
     {
-        unsafe {
-            postfilter_crossfade_add_neon(
+        if from_period.min(to_period) >= 4 {
+            unsafe {
+                postfilter_crossfade_add_neon(
+                    x,
+                    start,
+                    end,
+                    local_base,
+                    from_period,
+                    from_gain,
+                    fg0,
+                    fg1,
+                    fg2,
+                    to_period,
+                    to_gain,
+                    tg0,
+                    tg1,
+                    tg2,
+                    window_sq,
+                );
+            }
+        } else {
+            postfilter_crossfade_add_scalar(
                 x,
                 start,
                 end,
@@ -707,7 +911,7 @@ pub fn postfilter_crossfade_add(
     }
     #[cfg(target_arch = "riscv64")]
     {
-        if rvv_available() {
+        if rvv_available() && from_period.min(to_period) >= 4 {
             unsafe {
                 postfilter_crossfade_add_rvv(
                     x,
@@ -747,7 +951,73 @@ pub fn postfilter_crossfade_add(
             );
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    {
+        if power9_available() && from_period.min(to_period) >= 4 {
+            unsafe {
+                postfilter_crossfade_add_vsx(
+                    x,
+                    start,
+                    end,
+                    local_base,
+                    from_period,
+                    from_gain,
+                    fg0,
+                    fg1,
+                    fg2,
+                    to_period,
+                    to_gain,
+                    tg0,
+                    tg1,
+                    tg2,
+                    window_sq,
+                );
+            }
+        } else {
+            postfilter_crossfade_add_scalar(
+                x,
+                start,
+                end,
+                local_base,
+                from_period,
+                from_gain,
+                fg0,
+                fg1,
+                fg2,
+                to_period,
+                to_gain,
+                tg0,
+                tg1,
+                tg2,
+                window_sq,
+            );
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", not(feature = "power9")))]
+    {
+        postfilter_crossfade_add_scalar(
+            x,
+            start,
+            end,
+            local_base,
+            from_period,
+            from_gain,
+            fg0,
+            fg1,
+            fg2,
+            to_period,
+            to_gain,
+            tg0,
+            tg1,
+            tg2,
+            window_sq,
+        );
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
+    )))]
     {
         postfilter_crossfade_add_scalar(
             x,
@@ -877,25 +1147,40 @@ pub fn fir8_dot_i16_scalar(h: &[i16], c: &[i16; 8]) -> i64 {
         + (p6 as i64 + p7 as i64)
 }
 
-/// 8-tap signed 16-bit FIR dot product, using NEON/RVV when available.
+/// 8-tap signed 16-bit FIR dot product, using NEON/RVV/VSX when available.
 #[inline]
 pub fn fir8_dot_i16(h: &[i16], c: &[i16; 8]) -> i64 {
+    assert!(
+        h.len() >= 8,
+        "fir8_dot_i16 requires at least 8 history samples"
+    );
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { fir8_dot_i16_neon(h.as_ptr(), c.as_ptr()) }
     }
     #[cfg(target_arch = "riscv64")]
     {
-        if rvv_available() {
-            let mut result: i64 = 0;
-            unsafe {
-                fir8_dot_i16_rvv(h.as_ptr(), c.as_ptr(), &mut result);
-            }
-            return result;
-        }
-        return fir8_dot_i16_scalar(h, c);
+        // The standalone RVV dispatch is slower than scalar on the K1, and
+        // the decoder's hot path uses the whole-frame SILK upsampler instead.
+        fir8_dot_i16_scalar(h, c)
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    {
+        if power9_available() {
+            unsafe { fir8_dot_i16_vsx(h.as_ptr(), c.as_ptr()) }
+        } else {
+            fir8_dot_i16_scalar(h, c)
+        }
+    }
+    #[cfg(all(target_arch = "powerpc64", not(feature = "power9")))]
+    {
+        fir8_dot_i16_scalar(h, c)
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
+    )))]
     {
         fir8_dot_i16_scalar(h, c)
     }
@@ -1039,20 +1324,15 @@ pub fn fir8_dot_scalar(h: &[i32], c: &[i32; 8]) -> i64 {
 /// 8-tap integer FIR dot product, using NEON/RVV when available.
 #[inline]
 pub fn fir8_dot(h: &[i32], c: &[i32; 8]) -> i64 {
+    assert!(h.len() >= 8, "fir8_dot requires at least 8 history samples");
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { fir8_dot_neon(h.as_ptr(), c.as_ptr()) }
     }
     #[cfg(target_arch = "riscv64")]
     {
-        if rvv_available() {
-            let mut result: i64 = 0;
-            unsafe {
-                fir8_dot_rvv(h.as_ptr(), c.as_ptr(), &mut result);
-            }
-            return result;
-        }
-        return fir8_dot_scalar(h, c);
+        // The standalone RVV dispatch is slower than scalar on the K1.
+        fir8_dot_scalar(h, c)
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
     {
@@ -1136,6 +1416,366 @@ pub unsafe fn pvq_rotate_pass_neon(x: &mut [f32], stride: usize, a: f32, b: f32)
     }
 }
 
+/// PowerPC VSX implementation of [`silk_lpc_dot`].
+///
+/// The exact 32x32->64 product shifted right by 16 is computed from 16-bit
+/// limbs using 32-bit vector multiplies, avoiding the need for a 64-bit
+/// vector element type in stdarch.
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+pub unsafe fn silk_lpc_dot_vsx(z: &[i32], a: &[i32], seed: i32) -> i32 {
+    use std::arch::powerpc64::*;
+    let n = z.len().min(a.len());
+    let z_ptr = z.as_ptr();
+    let a_ptr = a.as_ptr();
+    let mask = vec_splats(0xFFFFi32);
+    let shift16 = vec_splats(16u32);
+    let mut acc = vec_splats(0i32);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let zv = vec_xl(0, z_ptr.add(i));
+        let av = vec_xl(0, a_ptr.add(i));
+        let z_lo = vec_and(zv, mask);
+        let a_lo = vec_and(av, mask);
+        let z_hi = vec_sra(zv, shift16);
+        let a_hi = vec_sra(av, shift16);
+        let p_lo = vec_mul(z_lo, a_lo);
+        let p_lo_hi = vec_sr(p_lo, shift16);
+        let p_hl = vec_mul(z_hi, a_lo);
+        let p_lh = vec_mul(z_lo, a_hi);
+        let p_hh = vec_sl(vec_mul(z_hi, a_hi), shift16);
+        let term = vec_add(vec_add(p_lo_hi, p_hl), vec_add(p_lh, p_hh));
+        acc = vec_add(acc, term);
+        i += 4;
+    }
+    let mut lanes = [0i32; 4];
+    vec_xst(acc, 0, lanes.as_mut_ptr());
+    let mut sum = seed;
+    for lane in lanes {
+        sum = sum.wrapping_add(lane);
+    }
+    while i < n {
+        let term = ((*z_ptr.add(i) as i64 * *a_ptr.add(i) as i64) >> 16) as i32;
+        sum = sum.wrapping_add(term);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+const VSX_REVERSE4_MASK: [u8; 16] = [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3];
+
+/// PowerPC VSX implementation of [`pvq_scale`].
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+pub unsafe fn pvq_scale_vsx(input: &[i32], scale: f32, out: &mut [f32]) {
+    use std::arch::powerpc64::*;
+    let n = input.len().min(out.len());
+    let vscale = vec_splats(scale);
+    let in_ptr = input.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v = vec_xl(0, in_ptr.add(i));
+        let f = vec_ctf::<0, _>(v);
+        let result = vec_mul(f, vscale);
+        vec_xst(result, 0, out_ptr.add(i));
+        i += 4;
+    }
+    while i < n {
+        *out_ptr.add(i) = *in_ptr.add(i) as f32 * scale;
+        i += 1;
+    }
+}
+
+/// PowerPC VSX implementation of [`pvq_rotate_pass`].
+///
+/// The scalar reference uses `f32::mul_add`, so the vector multiply-add must
+/// be fused to remain bit-identical. This mirrors the NEON/RVV kernels.
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+pub unsafe fn pvq_rotate_pass_vsx(x: &mut [f32], stride: usize, a: f32, b: f32) {
+    use std::arch::powerpc64::*;
+    let r = x.len();
+    if stride == 0 || stride >= r {
+        return;
+    }
+    let va = vec_splats(a);
+    let vb = vec_splats(b);
+    let ptr = x.as_mut_ptr();
+    let cptr = ptr as *const f32;
+    let forward = r - stride;
+    let mut i = 0usize;
+    while i + 4 <= forward {
+        let uv = vec_xl(0, cptr.add(i));
+        let vv = vec_xl(0, cptr.add(i + stride));
+        let new_v = vec_madd(va, vv, vec_mul(vb, uv));
+        let new_u = vec_madd(va, uv, vec_neg(vec_mul(vb, vv)));
+        vec_xst(new_v, 0, ptr.add(i + stride));
+        vec_xst(new_u, 0, ptr.add(i));
+        i += 4;
+    }
+    while i < forward {
+        let u = *ptr.add(i);
+        let v = *ptr.add(i + stride);
+        *ptr.add(i + stride) = a.mul_add(v, b * u);
+        *ptr.add(i) = a.mul_add(u, -(b * v));
+        i += 1;
+    }
+    if r > 2 * stride {
+        let start = r - 2 * stride - 1;
+        let mut hi = start as isize;
+        while hi >= 3 {
+            let base = (hi - 3) as usize;
+            let uv = vec_xl(0, cptr.add(base));
+            let vv = vec_xl(0, cptr.add(base + stride));
+            let new_v = vec_madd(va, vv, vec_mul(vb, uv));
+            let new_u = vec_madd(va, uv, vec_neg(vec_mul(vb, vv)));
+            vec_xst(new_v, 0, ptr.add(base + stride));
+            vec_xst(new_u, 0, ptr.add(base));
+            hi -= 4;
+        }
+        while hi >= 0 {
+            let idx = hi as usize;
+            let u = *ptr.add(idx);
+            let v = *ptr.add(idx + stride);
+            *ptr.add(idx + stride) = a.mul_add(v, b * u);
+            *ptr.add(idx) = a.mul_add(u, -(b * v));
+            hi -= 1;
+        }
+    }
+}
+
+/// PowerPC VSX implementation of [`overlap_add`].
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+pub unsafe fn overlap_add_vsx(
+    hist: &mut [f32],
+    base: usize,
+    tails: &[f32],
+    w: &[f32; 120],
+    count: usize,
+) {
+    use std::arch::powerpc64::*;
+    let ptr = hist.as_mut_ptr();
+    let cptr = ptr as *const f32;
+    let tails_ptr = tails.as_ptr();
+    let w_ptr = w.as_ptr();
+    let rev_mask = vec_xl(0, VSX_REVERSE4_MASK.as_ptr());
+    let mut i = 0usize;
+    while i + 4 <= count {
+        let tail = vec_xl(0, tails_ptr.add(i));
+        let rblock = vec_xl(0, cptr.add(base + 116 - i));
+        let rv = vec_perm(rblock, rblock, rev_mask);
+        let w_i = vec_xl(0, w_ptr.add(i));
+        let wblock = vec_xl(0, w_ptr.add(116 - i));
+        let wrev = vec_perm(wblock, wblock, rev_mask);
+        let low = vec_sub(vec_mul(tail, wrev), vec_mul(rv, w_i));
+        let high = vec_add(vec_mul(tail, w_i), vec_mul(rv, wrev));
+        let high_rev = vec_perm(high, high, rev_mask);
+        vec_xst(low, 0, ptr.add(base + i));
+        vec_xst(high_rev, 0, ptr.add(base + 116 - i));
+        i += 4;
+    }
+    while i < count {
+        let tail = tails[i];
+        let rv = hist[base + 119 - i];
+        let wi = w[i];
+        let wre = w[119 - i];
+        hist[base + i] = tail * wre - rv * wi;
+        hist[base + 119 - i] = tail * wi + rv * wre;
+        i += 1;
+    }
+}
+
+/// PowerPC VSX implementation of the constant-tap post-filter loop.
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn postfilter_comb_add_vsx(
+    x: &mut [f32],
+    start: usize,
+    end: usize,
+    period: usize,
+    gain: f32,
+    g0: f32,
+    g1: f32,
+    g2: f32,
+) {
+    use std::arch::powerpc64::*;
+    let vg0 = vec_splats(g0);
+    let vg1 = vec_splats(g1);
+    let vg2 = vec_splats(g2);
+    let vgain = vec_splats(gain);
+    let ptr = x.as_mut_ptr();
+    let cptr = ptr as *const f32;
+    let mut n = start;
+    while n + 4 <= end {
+        let base = n - period - 2;
+        let xm2 = vec_xl(0, cptr.add(base));
+        let xm1 = vec_xl(0, cptr.add(base + 1));
+        let x0 = vec_xl(0, cptr.add(base + 2));
+        let xp1 = vec_xl(0, cptr.add(base + 3));
+        let xp2 = vec_xl(0, cptr.add(base + 4));
+        let t0 = vec_mul(vg0, x0);
+        let t1 = vec_mul(vg1, vec_add(xp1, xm1));
+        let t2 = vec_mul(vg2, vec_add(xp2, xm2));
+        let add = vec_mul(vgain, vec_add(vec_add(t0, t1), t2));
+        let cur = vec_xl(0, cptr.add(n));
+        vec_xst(vec_add(cur, add), 0, ptr.add(n));
+        n += 4;
+    }
+    while n < end {
+        let base = n - period;
+        let add = gain
+            * (g0 * x[base] + g1 * (x[base + 1] + x[base - 1]) + g2 * (x[base + 2] + x[base - 2]));
+        x[n] += add;
+        n += 1;
+    }
+}
+
+/// PowerPC VSX implementation of the cross-fade post-filter loop.
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn postfilter_crossfade_add_vsx(
+    x: &mut [f32],
+    start: usize,
+    end: usize,
+    local_base: usize,
+    from_period: usize,
+    from_gain: f32,
+    fg0: f32,
+    fg1: f32,
+    fg2: f32,
+    to_period: usize,
+    to_gain: f32,
+    tg0: f32,
+    tg1: f32,
+    tg2: f32,
+    window_sq: &[f32; 120],
+) {
+    use std::arch::powerpc64::*;
+    let vfg0 = vec_splats(fg0);
+    let vfg1 = vec_splats(fg1);
+    let vfg2 = vec_splats(fg2);
+    let vfgain = vec_splats(from_gain);
+    let vtg0 = vec_splats(tg0);
+    let vtg1 = vec_splats(tg1);
+    let vtg2 = vec_splats(tg2);
+    let vtgain = vec_splats(to_gain);
+    let vone = vec_splats(1.0f32);
+    let ptr = x.as_mut_ptr();
+    let cptr = ptr as *const f32;
+    let mut n = start;
+    let comb4 = |base: usize,
+                 vg0: vector_float,
+                 vg1: vector_float,
+                 vg2: vector_float,
+                 vgain: vector_float|
+     -> vector_float {
+        let xm2 = vec_xl(0, cptr.add(base - 2));
+        let xm1 = vec_xl(0, cptr.add(base - 1));
+        let x0 = vec_xl(0, cptr.add(base));
+        let xp1 = vec_xl(0, cptr.add(base + 1));
+        let xp2 = vec_xl(0, cptr.add(base + 2));
+        let t0 = vec_mul(vg0, x0);
+        let t1 = vec_mul(vg1, vec_add(xp1, xm1));
+        let t2 = vec_mul(vg2, vec_add(xp2, xm2));
+        vec_mul(vgain, vec_add(vec_add(t0, t1), t2))
+    };
+    while n + 4 <= end {
+        let bf = n - from_period;
+        let bt = n - to_period;
+        let a = comb4(bf, vfg0, vfg1, vfg2, vfgain);
+        let b = comb4(bt, vtg0, vtg1, vtg2, vtgain);
+        let f = vec_xl(0, window_sq.as_ptr().add(n - local_base));
+        let add = vec_add(vec_mul(vec_sub(vone, f), a), vec_mul(f, b));
+        let cur = vec_xl(0, cptr.add(n));
+        vec_xst(vec_add(cur, add), 0, ptr.add(n));
+        n += 4;
+    }
+    while n < end {
+        let local = n - local_base;
+        let f = window_sq[local];
+        let bf = n - from_period;
+        let bt = n - to_period;
+        let a = from_gain
+            * (fg0 * x[bf] + fg1 * (x[bf + 1] + x[bf - 1]) + fg2 * (x[bf + 2] + x[bf - 2]));
+        let b =
+            to_gain * (tg0 * x[bt] + tg1 * (x[bt + 1] + x[bt - 1]) + tg2 * (x[bt + 2] + x[bt - 2]));
+        x[n] += (1.0 - f) * a + f * b;
+        n += 1;
+    }
+}
+
+/// PowerPC VSX implementation of [`fir8_dot_i16`].
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+#[inline(always)]
+pub unsafe fn fir8_dot_i16_vsx(h: *const i16, c: *const i16) -> i64 {
+    use std::arch::powerpc64::*;
+    let hv = vec_xl(0, h);
+    let cv = vec_xl(0, c);
+    let pe = vec_mule(hv, cv);
+    let po = vec_mulo(hv, cv);
+    let sum = vec_add(pe, po);
+    let mut lanes = [0i32; 4];
+    vec_xst(sum, 0, lanes.as_mut_ptr());
+    (lanes[0] as i64 + lanes[1] as i64) + (lanes[2] as i64 + lanes[3] as i64)
+}
+
+/// PowerPC VSX implementation of [`silk_upsample_fir`].
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn silk_upsample_fir_vsx(
+    h: &[i16],
+    base: usize,
+    coefficients: &[[i16; 8]; 12],
+    frac_table: &[u8; 97],
+    fo: usize,
+    fs: usize,
+    n_out: usize,
+    out: &mut Vec<i32>,
+) {
+    out.clear();
+    if n_out == 0 {
+        return;
+    }
+    if base < 8 || fo == 0 {
+        return;
+    }
+    out.reserve(n_out);
+    let h_ptr = h.as_ptr();
+    let coeff_ptr = coefficients.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let delta = 2 * fs;
+    let single_step = delta < fo;
+    let mut j = 0usize;
+    let mut rem = 0usize;
+    for i in 0..n_out {
+        let f = *frac_table.get_unchecked(rem) as usize;
+        let coeff = coeff_ptr.add(f);
+        let lo = base + j - 8;
+        let v = fir8_dot_i16_vsx(h_ptr.add(lo), coeff as *const i16);
+        *out_ptr.add(i) = lim16_local(rnd64_local(v, 15) as i32);
+        rem += delta;
+        if single_step {
+            if rem >= fo {
+                rem -= fo;
+                j += 1;
+            }
+        } else {
+            while rem >= fo {
+                rem -= fo;
+                j += 1;
+            }
+        }
+    }
+    out.set_len(n_out);
+}
+
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     r#"
@@ -1173,7 +1813,7 @@ av_opus_rvv_fir8_dot:
     vle32.v v0, (a0)
     vle32.v v1, (a1)
     vwmul.vv v2, v0, v1
-    vsetvli zero, t0, e64, m2, ta, ma
+    vsetvli zero, t0, e64, m2, tu, ma
     vadd.vv v4, v4, v2
     slli t1, t0, 2
     add a0, a0, t1
@@ -1207,7 +1847,7 @@ av_opus_rvv_fir8_dot_i16:
     ble t3, t1, .Lav_opus_rvv_fir8i16_use_t3
     mv t3, t1
 .Lav_opus_rvv_fir8i16_use_t3:
-    vsetvli t3, t3, e32, m1, ta, ma
+    vsetvli t3, t3, e32, m1, tu, ma
     vle16.v v0, (t5)
     vle16.v v1, (t6)
     vsext.vf2 v2, v0
@@ -1240,6 +1880,9 @@ av_opus_rvv_silk_upsample_fir:
     beqz a4, .Lav_opus_rvv_silk_done
     li s0, 0
     li s1, 0
+    li t0, 16384
+    li t1, 32767
+    li t4, -32768
 .Lav_opus_rvv_silk_fast_output:
     add t5, a2, s0
     lbu t5, 0(t5)
@@ -1256,13 +1899,10 @@ av_opus_rvv_silk_upsample_fir:
     vsetivli zero, 8, e64, m2, ta, ma
     vredsum.vs v6, v4, v30
     vmv.x.s t2, v6
-    li t3, 16384
-    add t2, t2, t3
+    add t2, t2, t0
     srai t2, t2, 15
-    li t3, 32767
-    bgt t2, t3, .Lav_opus_rvv_silk_fast_hi
-    li t3, -32768
-    blt t2, t3, .Lav_opus_rvv_silk_fast_lo
+    bgt t2, t1, .Lav_opus_rvv_silk_fast_hi
+    blt t2, t4, .Lav_opus_rvv_silk_fast_lo
 .Lav_opus_rvv_silk_fast_store:
     sw t2, 0(a3)
     addi a3, a3, 4
@@ -1277,10 +1917,10 @@ av_opus_rvv_silk_upsample_fir:
     bnez a4, .Lav_opus_rvv_silk_fast_output
     j .Lav_opus_rvv_silk_done
 .Lav_opus_rvv_silk_fast_hi:
-    li t2, 32767
+    mv t2, t1
     j .Lav_opus_rvv_silk_fast_store
 .Lav_opus_rvv_silk_fast_lo:
-    li t2, -32768
+    mv t2, t4
     j .Lav_opus_rvv_silk_fast_store
 
 .Lav_opus_rvv_silk_slow_setup:
@@ -1303,7 +1943,7 @@ av_opus_rvv_silk_upsample_fir:
     ble t3, t1, .Lav_opus_rvv_silk_use_t3
     mv t3, t1
 .Lav_opus_rvv_silk_use_t3:
-    vsetvli t3, t3, e32, m1, ta, ma
+    vsetvli t3, t3, e32, m1, tu, ma
     vle16.v v0, (t5)
     vle16.v v1, (t6)
     vsext.vf2 v2, v0
@@ -1908,7 +2548,7 @@ av_opus_rvv_lpc_dot:
     vle32.v v0, (a0)
     vle32.v v1, (a1)
     vwmul.vv v2, v0, v1
-    vsetvli zero, t0, e64, m2, ta, ma
+    vsetvli zero, t0, e64, m2, tu, ma
     vsra.vi v2, v2, 16
     vadd.vv v4, v4, v2
     slli t1, t0, 2

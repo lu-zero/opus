@@ -123,6 +123,12 @@ fn fir8_dot_matches_scalar_bit_for_bit() {
             simd::fir8_dot(&h, &c),
             "case {cases} h={h:?} c={c:?}"
         );
+        #[cfg(target_arch = "riscv64")]
+        if simd::rvv_available() {
+            let mut got = 0i64;
+            unsafe { simd::fir8_dot_rvv(h.as_ptr(), c.as_ptr(), &mut got) };
+            assert_eq!(simd::fir8_dot_scalar(&h, &c), got);
+        }
         cases += 1;
     }
     assert_eq!(cases, 256);
@@ -274,6 +280,12 @@ fn fir8_dot_i16_matches_scalar_bit_for_bit() {
             simd::fir8_dot_i16_scalar(&h, &c),
             simd::fir8_dot_i16(&h, &c)
         );
+        #[cfg(target_arch = "riscv64")]
+        if simd::rvv_available() {
+            let mut got = 0i64;
+            unsafe { simd::fir8_dot_i16_rvv(h.as_ptr(), c.as_ptr(), &mut got) };
+            assert_eq!(simd::fir8_dot_i16_scalar(&h, &c), got);
+        }
         #[cfg(target_arch = "aarch64")]
         {
             let got = unsafe { simd::fir8_dot_i16_neon(h.as_ptr(), c.as_ptr()) };
@@ -394,6 +406,115 @@ fn silk_lpc_dot_matches_scalar_bit_for_bit() {
                 simd::silk_lpc_dot(&z, &a, seed),
                 "len={len}"
             );
+            #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+            if simd::power9_available() {
+                assert_eq!(
+                    simd::silk_lpc_dot_scalar(&z, &a, seed),
+                    unsafe { simd::silk_lpc_dot_vsx(&z, &a, seed) },
+                    "power9 len={len}"
+                );
+            }
         }
     }
+}
+
+#[test]
+fn safe_wrappers_validate_preconditions() {
+    let c32 = [0i32; 8];
+    let c16 = [0i16; 8];
+    assert!(std::panic::catch_unwind(|| simd::fir8_dot(&[0i32; 7], &c32)).is_err());
+    assert!(std::panic::catch_unwind(|| simd::fir8_dot_i16(&[0i16; 7], &c16)).is_err());
+
+    let coefficients = [[0i16; 8]; 12];
+    let mut frac_table = [0u8; 97];
+    let mut out = Vec::new();
+    let h = [0i16; 32];
+    // fo == 0
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        av_opus::simd::silk_upsample_fir(&h, 8, &coefficients, &frac_table, 0, 8, 1, &mut out)
+    }))
+    .is_err());
+    // fo > 97
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        av_opus::simd::silk_upsample_fir(&h, 8, &coefficients, &frac_table, 98, 8, 1, &mut out)
+    }))
+    .is_err());
+    // base < 8
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        av_opus::simd::silk_upsample_fir(&h, 7, &coefficients, &frac_table, 8, 8, 1, &mut out)
+    }))
+    .is_err());
+    // history too short
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        av_opus::simd::silk_upsample_fir(&h[..7], 8, &coefficients, &frac_table, 8, 8, 1, &mut out)
+    }))
+    .is_err());
+    // coefficient index out of range
+    frac_table[0] = 12;
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        av_opus::simd::silk_upsample_fir(&h, 8, &coefficients, &frac_table, 1, 8, 1, &mut out)
+    }))
+    .is_err());
+
+    let window = [0.0f32; 120];
+    let mut hist = vec![0.0f32; 120];
+    let tails = [0.0f32; 64];
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::overlap_add(&mut hist[..119], 0, &tails, &window, 1)
+    }))
+    .is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::overlap_add(&mut hist, 0, &tails, &window, 61)
+    }))
+    .is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::overlap_add(&mut hist, 0, &tails[..3], &window, 4)
+    }))
+    .is_err());
+
+    let mut x = vec![0.0f32; 128];
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::postfilter_comb_add(&mut x, 20, 64, 1, 1.0, 0.3, 0.2, 0.1)
+    }))
+    .is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::postfilter_comb_add(&mut x, 16, 64, 16, 1.0, 0.3, 0.2, 0.1)
+    }))
+    .is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::postfilter_comb_add(&mut x, 18, 129, 16, 1.0, 0.3, 0.2, 0.1)
+    }))
+    .is_err());
+
+    let w_sq = [0.5f32; 120];
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::postfilter_crossfade_add(
+            &mut x, 20, 64, 0, 1, 1.0, 0.3, 0.2, 0.1, 16, 1.0, 0.3, 0.2, 0.1, &w_sq,
+        )
+    }))
+    .is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::postfilter_crossfade_add(
+            &mut x, 17, 64, 0, 16, 1.0, 0.3, 0.2, 0.1, 16, 1.0, 0.3, 0.2, 0.1, &w_sq,
+        )
+    }))
+    .is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::postfilter_crossfade_add(
+            &mut x, 20, 129, 0, 16, 1.0, 0.3, 0.2, 0.1, 16, 1.0, 0.3, 0.2, 0.1, &w_sq,
+        )
+    }))
+    .is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::postfilter_crossfade_add(
+            &mut x, 20, 130, 0, 16, 1.0, 0.3, 0.2, 0.1, 16, 1.0, 0.3, 0.2, 0.1, &w_sq,
+        )
+    }))
+    .is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simd::postfilter_crossfade_add(
+            &mut x, 20, 64, 21, 16, 1.0, 0.3, 0.2, 0.1, 16, 1.0, 0.3, 0.2, 0.1, &w_sq,
+        )
+    }))
+    .is_err());
 }

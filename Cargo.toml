@@ -14,6 +14,9 @@ categories = ["multimedia::audio", "multimedia::encoding"]
 name = "av_opus"
 path = "src/lib.rs"
 
+[features]
+power9 = []
+
 # Separate workspace: this crate must not be part of the parent repository's
 # workspace or read the parent crate's code.
 [workspace]

@@ -1090,13 +1090,17 @@ fn haar(x: &mut [f32], size: usize, stride: usize) {
     }
 }
 
-fn interleave_order(stride: usize) -> Vec<usize> {
+fn interleave_order(stride: usize, s: usize) -> usize {
+    const ORDER2: [usize; 2] = [1, 0];
+    const ORDER4: [usize; 4] = [3, 0, 2, 1];
+    const ORDER8: [usize; 8] = [7, 0, 4, 3, 6, 1, 5, 2];
+    const ORDER16: [usize; 16] = [15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5];
     match stride {
-        2 => vec![1, 0],
-        4 => vec![3, 0, 2, 1],
-        8 => vec![7, 0, 4, 3, 6, 1, 5, 2],
-        16 => vec![15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5],
-        _ => (0..stride).collect(),
+        2 => ORDER2[s],
+        4 => ORDER4[s],
+        8 => ORDER8[s],
+        16 => ORDER16[s],
+        _ => s,
     }
 }
 
@@ -1104,20 +1108,20 @@ fn reorder(x: &mut [f32], stride: usize, run: usize, special_order: bool, forwar
     if stride == 0 || run == 0 || stride * run != x.len() {
         return;
     }
-    let order = if special_order {
-        interleave_order(stride)
-    } else {
-        (0..stride).collect()
-    };
     let mut old = [0.0f32; PVQ_MAX_N];
     let len = x.len().min(PVQ_MAX_N);
     old[..len].copy_from_slice(&x[..len]);
     for s in 0..stride {
+        let order_s = if special_order {
+            interleave_order(stride, s)
+        } else {
+            s
+        };
         for j in 0..run {
             if forward {
-                x[order[s] * run + j] = old[j * stride + s];
+                x[order_s * run + j] = old[j * stride + s];
             } else {
-                x[j * stride + s] = old[order[s] * run + j];
+                x[j * stride + s] = old[order_s * run + j];
             }
         }
     }

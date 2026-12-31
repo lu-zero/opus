@@ -3,6 +3,14 @@
 //! and neural PLC extensions).
 
 #![warn(missing_docs)]
+#![cfg_attr(
+    all(target_arch = "powerpc64", feature = "power9"),
+    feature(
+        stdarch_powerpc,
+        powerpc_target_feature,
+        stdarch_powerpc_feature_detection
+    )
+)]
 
 pub mod celt;
 pub mod dred;

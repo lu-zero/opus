@@ -4,6 +4,9 @@ use std::sync::OnceLock;
 
 use super::tables::BAND_EDGES;
 
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+use std::arch::powerpc64::vector_float;
+
 pub const DEEMPHASIS: f32 = 27853.0 / 32768.0;
 
 /// Number of output history samples kept between frames.
@@ -493,6 +496,20 @@ fn combine_block(
 ) {
     let n_stage = m * r;
     let mut k0 = 0usize;
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    if use_simd && crate::simd::power9_available() && m >= 4 {
+        if let Some(tw) = tw {
+            unsafe {
+                k0 = match r {
+                    2 => combine_radix2_vsx(block, m, tw),
+                    3 => combine_radix3_vsx(block, m, tw),
+                    4 => combine_radix4_vsx(block, m, tw),
+                    5 => combine_radix5_vsx(block, m, tw),
+                    _ => 0,
+                };
+            }
+        }
+    }
     #[cfg(target_arch = "aarch64")]
     if use_simd && m >= 4 {
         if let Some(tw) = tw {
@@ -693,6 +710,235 @@ fn fft_iter(input: &[Complex], n: usize, output: &mut [Complex], trig: &MdctTrig
         }
         m = block_size;
     }
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+#[inline]
+unsafe fn load_complex4_vsx(ptr: *const Complex) -> (vector_float, vector_float) {
+    use std::arch::powerpc64::*;
+    let a = vec_xl(0, ptr as *const f32);
+    let b = vec_xl(0, (ptr as *const f32).add(4));
+    let p = vec_mergeh(a, b);
+    let q = vec_mergel(a, b);
+    (vec_mergeh(p, q), vec_mergel(p, q))
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+#[inline]
+unsafe fn store_complex4_vsx(ptr: *mut Complex, re: vector_float, im: vector_float) {
+    use std::arch::powerpc64::*;
+    let lo = vec_mergeh(re, im);
+    let hi = vec_mergel(re, im);
+    vec_xst(lo, 0, ptr as *mut f32);
+    vec_xst(hi, 0, (ptr as *mut f32).add(4));
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+#[inline]
+unsafe fn cmul_vsx(
+    xr: vector_float,
+    xi: vector_float,
+    yr: vector_float,
+    yi: vector_float,
+) -> (vector_float, vector_float) {
+    use std::arch::powerpc64::*;
+    // Matches Complex::mul, which uses f32::mul_add.
+    let re = vec_madd(xr, yr, vec_neg(vec_mul(xi, yi)));
+    let im = vec_madd(xr, yi, vec_mul(xi, yr));
+    (re, im)
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+unsafe fn combine_radix2_vsx(output: &mut [Complex], m: usize, tw: &StageTwiddles) -> usize {
+    use std::arch::powerpc64::*;
+    let mut k0 = 0usize;
+    let out_ptr = output.as_mut_ptr();
+    while k0 + 4 <= m {
+        let y0 = load_complex4_vsx(out_ptr.add(k0));
+        let y1 = load_complex4_vsx(out_ptr.add(m + k0));
+        let w1 = load_complex4_vsx(tw.tw1.as_ptr().add(k0));
+        let x1 = cmul_vsx(y1.0, y1.1, w1.0, w1.1);
+        let o0 = (vec_add(y0.0, x1.0), vec_add(y0.1, x1.1));
+        let o1 = (vec_sub(y0.0, x1.0), vec_sub(y0.1, x1.1));
+        store_complex4_vsx(out_ptr.add(k0), o0.0, o0.1);
+        store_complex4_vsx(out_ptr.add(m + k0), o1.0, o1.1);
+        k0 += 4;
+    }
+    k0
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+unsafe fn combine_radix3_vsx(output: &mut [Complex], m: usize, tw: &StageTwiddles) -> usize {
+    use std::arch::powerpc64::*;
+    let mut k0 = 0usize;
+    let out_ptr = output.as_mut_ptr();
+    let vc = vec_splats(COS_2PI_3);
+    let vs = vec_splats(SIN_2PI_3);
+    while k0 + 4 <= m {
+        let y0 = load_complex4_vsx(out_ptr.add(k0));
+        let y1 = load_complex4_vsx(out_ptr.add(m + k0));
+        let y2 = load_complex4_vsx(out_ptr.add(2 * m + k0));
+        let w1 = load_complex4_vsx(tw.tw1.as_ptr().add(k0));
+        let w2 = load_complex4_vsx(tw.tw2.as_ptr().add(k0));
+        let t1 = cmul_vsx(y1.0, y1.1, w1.0, w1.1);
+        let t2 = cmul_vsx(y2.0, y2.1, w2.0, w2.1);
+
+        let out0r = vec_add(vec_add(y0.0, t1.0), t2.0);
+        let out0i = vec_add(vec_add(y0.1, t1.1), t2.1);
+        let sumr = vec_add(t1.0, t2.0);
+        let sumi = vec_add(t1.1, t2.1);
+        let diffr = vec_sub(t1.0, t2.0);
+        let diffi = vec_sub(t1.1, t2.1);
+        let base_r = vec_add(y0.0, vec_mul(vc, sumr));
+        let base_i = vec_add(y0.1, vec_mul(vc, sumi));
+        let rot_r = vec_mul(vec_neg(diffi), vs);
+        let rot_i = vec_mul(diffr, vs);
+        let out1r = vec_add(base_r, rot_r);
+        let out1i = vec_add(base_i, rot_i);
+        let out2r = vec_sub(base_r, rot_r);
+        let out2i = vec_sub(base_i, rot_i);
+
+        store_complex4_vsx(out_ptr.add(k0), out0r, out0i);
+        store_complex4_vsx(out_ptr.add(m + k0), out1r, out1i);
+        store_complex4_vsx(out_ptr.add(2 * m + k0), out2r, out2i);
+        k0 += 4;
+    }
+    k0
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+unsafe fn combine_radix4_vsx(output: &mut [Complex], m: usize, tw: &StageTwiddles) -> usize {
+    use std::arch::powerpc64::*;
+    let mut k0 = 0usize;
+    let out_ptr = output.as_mut_ptr();
+    while k0 + 4 <= m {
+        let y0 = load_complex4_vsx(out_ptr.add(k0));
+        let y1 = load_complex4_vsx(out_ptr.add(m + k0));
+        let y2 = load_complex4_vsx(out_ptr.add(2 * m + k0));
+        let y3 = load_complex4_vsx(out_ptr.add(3 * m + k0));
+        let w1 = load_complex4_vsx(tw.tw1.as_ptr().add(k0));
+        let w2 = load_complex4_vsx(tw.tw2.as_ptr().add(k0));
+        let w3 = load_complex4_vsx(tw.tw3.as_ptr().add(k0));
+        let x1 = cmul_vsx(y1.0, y1.1, w1.0, w1.1);
+        let x2 = cmul_vsx(y2.0, y2.1, w2.0, w2.1);
+        let x3 = cmul_vsx(y3.0, y3.1, w3.0, w3.1);
+
+        let ar = vec_add(y0.0, x2.0);
+        let ai = vec_add(y0.1, x2.1);
+        let br = vec_sub(y0.0, x2.0);
+        let bi = vec_sub(y0.1, x2.1);
+        let cr = vec_add(x1.0, x3.0);
+        let ci = vec_add(x1.1, x3.1);
+        let dr = vec_sub(x1.0, x3.0);
+        let di = vec_sub(x1.1, x3.1);
+
+        let o0r = vec_add(ar, cr);
+        let o0i = vec_add(ai, ci);
+        let o1r = vec_add(br, di);
+        let o1i = vec_sub(bi, dr);
+        let o2r = vec_sub(ar, cr);
+        let o2i = vec_sub(ai, ci);
+        let o3r = vec_sub(br, di);
+        let o3i = vec_add(bi, dr);
+
+        store_complex4_vsx(out_ptr.add(k0), o0r, o0i);
+        store_complex4_vsx(out_ptr.add(m + k0), o1r, o1i);
+        store_complex4_vsx(out_ptr.add(2 * m + k0), o2r, o2i);
+        store_complex4_vsx(out_ptr.add(3 * m + k0), o3r, o3i);
+        k0 += 4;
+    }
+    k0
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+unsafe fn combine_radix5_vsx(output: &mut [Complex], m: usize, tw: &StageTwiddles) -> usize {
+    use std::arch::powerpc64::*;
+    let mut k0 = 0usize;
+    let out_ptr = output.as_mut_ptr();
+    let vc1 = vec_splats(COS_2PI_5);
+    let vs1 = vec_splats(SIN_2PI_5);
+    let vc2 = vec_splats(COS_4PI_5);
+    let vs2 = vec_splats(SIN_4PI_5);
+    while k0 + 4 <= m {
+        let x0 = load_complex4_vsx(out_ptr.add(k0));
+        let y1 = load_complex4_vsx(out_ptr.add(m + k0));
+        let y2 = load_complex4_vsx(out_ptr.add(2 * m + k0));
+        let y3 = load_complex4_vsx(out_ptr.add(3 * m + k0));
+        let y4 = load_complex4_vsx(out_ptr.add(4 * m + k0));
+        let w1 = load_complex4_vsx(tw.tw1.as_ptr().add(k0));
+        let w2 = load_complex4_vsx(tw.tw2.as_ptr().add(k0));
+        let w3 = load_complex4_vsx(tw.tw3.as_ptr().add(k0));
+        let w4 = load_complex4_vsx(tw.tw4.as_ptr().add(k0));
+        let t1 = cmul_vsx(y1.0, y1.1, w1.0, w1.1);
+        let t2 = cmul_vsx(y2.0, y2.1, w2.0, w2.1);
+        let t3 = cmul_vsx(y3.0, y3.1, w3.0, w3.1);
+        let t4 = cmul_vsx(y4.0, y4.1, w4.0, w4.1);
+
+        let a1r = vec_add(t1.0, t4.0);
+        let a1i = vec_add(t1.1, t4.1);
+        let b1r = vec_sub(t1.0, t4.0);
+        let b1i = vec_sub(t1.1, t4.1);
+        let a2r = vec_add(t2.0, t3.0);
+        let a2i = vec_add(t2.1, t3.1);
+        let b2r = vec_sub(t2.0, t3.0);
+        let b2i = vec_sub(t2.1, t3.1);
+
+        let out0r = vec_add(vec_add(x0.0, a1r), a2r);
+        let out0i = vec_add(vec_add(x0.1, a1i), a2i);
+
+        let c1a1r = vec_mul(vc1, a1r);
+        let c1a1i = vec_mul(vc1, a1i);
+        let c2a2r = vec_mul(vc2, a2r);
+        let c2a2i = vec_mul(vc2, a2i);
+        let si1r = vec_mul(vs1, b1r);
+        let si1i = vec_mul(vs1, b1i);
+        let si2r = vec_mul(vs2, b2r);
+        let si2i = vec_mul(vs2, b2i);
+        let i1r = vec_neg(si1i);
+        let i1i = si1r;
+        let i2r = vec_neg(si2i);
+        let i2i = si2r;
+        let base1r = vec_add(vec_add(x0.0, c1a1r), c2a2r);
+        let base1i = vec_add(vec_add(x0.1, c1a1i), c2a2i);
+        let out1r = vec_add(vec_add(base1r, i1r), i2r);
+        let out1i = vec_add(vec_add(base1i, i1i), i2i);
+        let out4r = vec_sub(vec_sub(base1r, i1r), i2r);
+        let out4i = vec_sub(vec_sub(base1i, i1i), i2i);
+
+        let c2a1r = vec_mul(vc2, a1r);
+        let c2a1i = vec_mul(vc2, a1i);
+        let c1a2r = vec_mul(vc1, a2r);
+        let c1a2i = vec_mul(vc1, a2i);
+        let si2br = vec_mul(vs2, b1r);
+        let si2bi = vec_mul(vs2, b1i);
+        let si1br = vec_mul(vs1, b2r);
+        let si1bi = vec_mul(vs1, b2i);
+        let i2br = vec_neg(si2bi);
+        let i2bi = si2br;
+        let i1br = vec_neg(si1bi);
+        let i1bi = si1br;
+        let base2r = vec_add(vec_add(x0.0, c2a1r), c1a2r);
+        let base2i = vec_add(vec_add(x0.1, c2a1i), c1a2i);
+        let out2r = vec_sub(vec_add(base2r, i2br), i1br);
+        let out2i = vec_sub(vec_add(base2i, i2bi), i1bi);
+        let out3r = vec_add(vec_sub(base2r, i2br), i1br);
+        let out3i = vec_add(vec_sub(base2i, i2bi), i1bi);
+
+        store_complex4_vsx(out_ptr.add(k0), out0r, out0i);
+        store_complex4_vsx(out_ptr.add(m + k0), out1r, out1i);
+        store_complex4_vsx(out_ptr.add(2 * m + k0), out2r, out2i);
+        store_complex4_vsx(out_ptr.add(3 * m + k0), out3r, out3i);
+        store_complex4_vsx(out_ptr.add(4 * m + k0), out4r, out4i);
+        k0 += 4;
+    }
+    k0
 }
 
 #[cfg(target_arch = "aarch64")]

@@ -12,6 +12,11 @@
 - Added aarch64 NEON kernels (FFT radix 2-5 combines, MDCT pre/post rotation,
   PVQ scaling/rotation, 8-tap FIR dot) and RISC-V RVV 1.0 kernels (AT_HWCAP
   detection, scalar fallback), with bit-exactness tests.
+- Added POWER9 SIMD kernels behind the nightly-only `power9` Cargo feature
+  (stdarch VSX intrinsics, runtime `is_powerpc_feature_detected!("power9")`,
+  scalar fallback on stable).
+- Fixed RVV accumulator tail policy (`tu`) and validated the safe SIMD wrapper
+  preconditions.
 - Guarded `inverse_mdct`/`inverse_mdct_into` for inputs longer than the
   largest CELT frame (falls back to the direct formula instead of overflowing
   the fixed FFT buffers).
