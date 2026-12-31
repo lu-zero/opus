@@ -103,6 +103,12 @@ pub fn parse_extensions(
     num_frames: usize,
     frame_limit: Option<usize>,
 ) -> ExtensionParse {
+    if num_frames > 48 {
+        return ExtensionParse {
+            extensions: Vec::new(),
+            error: Some(EXTENSIONS_BAD),
+        };
+    }
     let limit = frame_limit.unwrap_or(num_frames).min(num_frames);
     if padding.is_empty() || num_frames == 0 || limit == 0 {
         return ExtensionParse {

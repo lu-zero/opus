@@ -378,25 +378,37 @@ pub fn parse_packet(data: &[u8], self_delimited: bool) -> Result<PacketInfo, Err
 impl PacketInfo {
     /// Total duration in samples per channel at 48 kHz.
     pub fn total_samples_48k(&self) -> usize {
-        self.frame_count * samples_per_frame_48k(self.config)
+        self.frame_count
+            .saturating_mul(samples_per_frame_48k(self.config))
     }
 
     /// Padding bytes of the packet.
     pub fn padding<'a>(&self, data: &'a [u8]) -> &'a [u8] {
         if self.padding_size == 0 {
-            &[]
-        } else {
-            &data[self.padding_offset..self.padding_offset + self.padding_size]
+            return &[];
         }
+        let Some(end) = self.padding_offset.checked_add(self.padding_size) else {
+            return &[];
+        };
+        if self.padding_offset > data.len() || end > data.len() {
+            return &[];
+        }
+        &data[self.padding_offset..end]
     }
 
     /// Frame data slices.
     pub fn frames<'a>(&self, data: &'a [u8]) -> Vec<&'a [u8]> {
-        let mut out = Vec::with_capacity(self.frame_count);
+        let mut out = Vec::with_capacity(self.frame_sizes.len().min(64));
         let mut off = self.payload_offset;
         for &sz in &self.frame_sizes {
-            out.push(&data[off..off + sz]);
-            off += sz;
+            let Some(end) = off.checked_add(sz) else {
+                break;
+            };
+            if off > data.len() || end > data.len() {
+                break;
+            }
+            out.push(&data[off..end]);
+            off = end;
         }
         out
     }

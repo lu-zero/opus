@@ -34,7 +34,12 @@ pub fn pulses(q: usize) -> usize {
 
 /// Return `(Q, cost(0), cost(1), ...)` for a partition.
 pub fn cost_list(level: i32, band: usize) -> (&'static [u8], usize) {
-    let start = COST_INDEX[(level + 1) as usize][band] as usize;
+    let level_index = level
+        .saturating_add(1)
+        .clamp(0, COST_INDEX.len() as i32 - 1) as usize;
+    let band_index = band.min(COST_INDEX[level_index].len() - 1);
+    let raw = COST_INDEX[level_index][band_index];
+    let start = if raw < 0 { 0 } else { raw as usize };
     let q = COST_DATA[start] as usize;
     (&COST_DATA[start..=start + q], q)
 }
@@ -569,6 +574,14 @@ pub(crate) fn window_sq_ref() -> &'static [f32; 120] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cost_list_invalid_inputs_are_safe() {
+        for &(level, band) in &[(-1, 0usize), (i32::MIN, 0), (i32::MAX, usize::MAX), (0, 21)] {
+            let (list, q) = cost_list(level, band);
+            assert_eq!(list.len(), q + 1);
+        }
+    }
 
     #[test]
     fn saturated_table_unrank_matches_fallback() {

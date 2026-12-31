@@ -13,7 +13,7 @@ pub struct RangeDecoder<'a> {
     storage: usize,
     offs: usize,
     end_offs: usize,
-    end_window: u32,
+    end_window: u64,
     nend_bits: u32,
     rng: u32,
     val: u32,
@@ -38,6 +38,12 @@ const DIV_MAGIC: [u64; MAX_DIV_SMALL + 1] = build_div_magic();
 
 #[inline]
 pub(crate) fn div_small(x: u32, ft: u32) -> u32 {
+    if ft == 0 {
+        return 0;
+    }
+    if ft as usize > MAX_DIV_SMALL {
+        return x / ft;
+    }
     let q = ((x as u64 * DIV_MAGIC[ft as usize]) >> 32) as u32;
     if q as u64 * ft as u64 > x as u64 {
         q - 1
@@ -135,6 +141,7 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// Section 7: bits used in 1/8 bit units.
+    #[inline]
     pub fn tell_frac(&self) -> u32 {
         let mut l = ilog(self.rng);
         let mut r = self.rng >> (l - 16);
@@ -192,7 +199,11 @@ impl<'a> RangeDecoder<'a> {
     pub fn decode_symbol(&mut self, freqs: &[u32]) -> u32 {
         let mut ft: u32 = 0;
         for &f in freqs {
-            ft += f;
+            ft = ft.wrapping_add(f);
+        }
+        if ft == 0 {
+            self.error = true;
+            return 0;
         }
         let scale = self.rng / ft;
         let fs = ft - (self.val / scale + 1).min(ft);
@@ -309,8 +320,16 @@ impl<'a> RangeDecoder<'a> {
     /// `icdf[k] = ft - fh[k]`, entries non-increasing, last is 0.
     /// `ftb` is log2 of the total frequency.
     pub fn decode_icdf(&mut self, icdf: &[u32], ftb: u32) -> u32 {
+        if icdf.is_empty() || ftb >= 32 {
+            self.error = true;
+            return 0;
+        }
         let ft = 1u32 << ftb;
         let scale = self.rng >> ftb;
+        if scale == 0 {
+            self.error = true;
+            return 0;
+        }
         let fs = ft - (self.val / scale + 1).min(ft);
         let mut k = 0usize;
         while k < icdf.len() {
@@ -334,8 +353,16 @@ impl<'a> RangeDecoder<'a> {
     /// Decode an inverse cumulative table stored as 8-bit entries.
     pub fn decode_icdf_u8(&mut self, icdf: &[u8], ftb: u32) -> u32 {
         // Convert on the fly without allocation.
+        if icdf.is_empty() || ftb >= 32 {
+            self.error = true;
+            return 0;
+        }
         let ft = 1u32 << ftb;
         let scale = self.rng >> ftb;
+        if scale == 0 {
+            self.error = true;
+            return 0;
+        }
         let fs = ft - (self.val / scale + 1).min(ft);
         let mut k = 0usize;
         loop {
@@ -421,20 +448,39 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// Read `n` raw bits from the end of the frame (section 6.1).
+    ///
+    /// The codec uses at most 25 bits at once. Requests up to 32 bits are
+    /// supported; larger requests set the error flag and return 0.
     pub fn bits(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
+        if n < 32 {
+            if n == 0 {
+                return 0;
+            }
+            self.total = self.total.wrapping_add(n);
+            while self.nend_bits < n {
+                let b = self.read_back_byte() as u64;
+                self.end_window |= b << self.nend_bits;
+                self.nend_bits += 8;
+            }
+            let ret = (self.end_window as u32) & ((1u32 << n) - 1);
+            self.end_window >>= n;
+            self.nend_bits -= n;
+            return ret;
         }
-        self.total = self.total.wrapping_add(n);
-        while self.nend_bits < n {
-            let b = self.read_back_byte();
-            self.end_window |= b << self.nend_bits;
-            self.nend_bits += 8;
+        if n == 32 {
+            self.total = self.total.wrapping_add(n);
+            while self.nend_bits < n {
+                let b = self.read_back_byte() as u64;
+                self.end_window |= b << self.nend_bits;
+                self.nend_bits += 8;
+            }
+            let ret = self.end_window as u32;
+            self.end_window >>= 32;
+            self.nend_bits -= 32;
+            return ret;
         }
-        let ret = self.end_window & ((1u32 << n) - 1);
-        self.end_window >>= n;
-        self.nend_bits -= n;
-        ret
+        self.error = true;
+        0
     }
 
     /// Decode a Laplace-distributed integer (section 8.1).

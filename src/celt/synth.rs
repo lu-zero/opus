@@ -350,13 +350,15 @@ fn fft_plans() -> &'static FftPlans {
 /// In-place output mixed-radix forward FFT of lengths dividing 480 (60, 120,
 /// 240, 480), using precomputed twiddles.  `input` is strided by `stride` and
 /// starts at `offset`; `output` receives `n` contiguous values.
-fn fft_direct(input: &[Complex], n: usize, output: &mut [Complex], trig: &MdctTrig) {
+fn fft_direct(input: &[Complex], n: usize, output: *mut Complex, trig: &MdctTrig) {
     for k in 0..n {
         let mut sum = Complex::default();
         for j in 0..n {
             sum = sum.add(input[j].mul(fft_twiddle(trig, n, (j * k) % n)));
         }
-        output[k] = sum;
+        unsafe {
+            output.add(k).write(sum);
+        }
     }
 }
 
@@ -484,6 +486,7 @@ unsafe fn combine_radix5_rvv(block: &mut [Complex], m: usize, tw: &StageTwiddles
     );
 }
 
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn combine_block(
@@ -494,10 +497,28 @@ fn combine_block(
     trig: &MdctTrig,
     use_simd: bool,
 ) {
+    let use_power9 = use_simd && crate::simd::power9_available();
+    let use_rvv = use_simd && crate::simd::rvv_available();
+    combine_block_inner(block, m, r, tw, trig, use_simd, use_power9, use_rvv);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn combine_block_inner(
+    block: &mut [Complex],
+    m: usize,
+    r: usize,
+    tw: Option<&StageTwiddles>,
+    trig: &MdctTrig,
+    use_simd: bool,
+    use_power9: bool,
+    use_rvv: bool,
+) {
+    let _ = (use_power9, use_rvv);
     let n_stage = m * r;
     let mut k0 = 0usize;
     #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
-    if use_simd && crate::simd::power9_available() && m >= 4 {
+    if use_power9 && m >= 4 {
         if let Some(tw) = tw {
             // Multiplication by the zero twiddle is bit-identical to the
             // scalar bypass only for finite, nonzero branch components.
@@ -535,7 +556,7 @@ fn combine_block(
         }
     }
     #[cfg(target_arch = "riscv64")]
-    if use_simd && crate::simd::rvv_available() && m >= 4 {
+    if use_rvv && m >= 4 {
         if let Some(tw) = tw {
             unsafe {
                 match r {
@@ -661,14 +682,14 @@ fn combine_block(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fft_iter(input: &[Complex], n: usize, output: &mut [Complex], trig: &MdctTrig, use_simd: bool) {
+fn fft_iter(input: &[Complex], n: usize, output: *mut Complex, trig: &MdctTrig, use_simd: bool) {
     let plans = fft_plans();
     let Some(plan) = plans.plans.get(n).and_then(|p| p.as_ref()) else {
         fft_direct(input, n, output, trig);
         return;
     };
     let src_ptr = input.as_ptr();
-    let dst_ptr = output.as_mut_ptr();
+    let dst_ptr = output;
     for (new_index, &old_index) in plan.perm.iter().enumerate() {
         unsafe {
             *dst_ptr.add(new_index) = *src_ptr.add(old_index as usize);
@@ -679,7 +700,7 @@ fn fft_iter(input: &[Complex], n: usize, output: &mut [Complex], trig: &MdctTrig
     }
     // First stage (m = 1): direct small DFT per contiguous block, no twiddles.
     let first_r = *plan.factors.last().unwrap() as usize;
-    let out_ptr = output.as_mut_ptr();
+    let out_ptr = output;
     for base in (0..n).step_by(first_r) {
         unsafe {
             let block = out_ptr.add(base);
@@ -727,15 +748,20 @@ fn fft_iter(input: &[Complex], n: usize, output: &mut [Complex], trig: &MdctTrig
             }
         }
     }
+    // SAFETY: the permutation and first stage above initialized all `n`
+    // elements of the output buffer.
+    let output = unsafe { std::slice::from_raw_parts_mut(output, n) };
     let mut m = first_r;
     let count = plan.factors.len();
+    let use_power9 = use_simd && crate::simd::power9_available();
+    let use_rvv = use_simd && crate::simd::rvv_available();
     for &radix in plan.factors[..count - 1].iter().rev() {
         let r = radix as usize;
         let block_size = m * r;
         let tw = stage_index(block_size).map(|idx| &trig.stages[idx]);
         for base in (0..n).step_by(block_size) {
             let block = &mut output[base..base + block_size];
-            combine_block(block, m, r, tw, trig, use_simd);
+            combine_block_inner(block, m, r, tw, trig, use_simd, use_power9, use_rvv);
         }
         m = block_size;
     }
@@ -1394,6 +1420,10 @@ fn inverse_mdct_impl(x: &[f32], out: &mut [f32], use_simd: bool) {
     let idx = size_index(h);
     let pre_table = idx.map(|i| &trig.pre[i]);
     let post_table = idx.map(|i| &trig.post[i]);
+    #[cfg(target_arch = "riscv64")]
+    let use_rvv = use_simd && crate::simd::rvv_available();
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    let use_power9 = use_simd && crate::simd::power9_available();
     // The input and FFT output arrays are fully written before use.  Keeping
     // them uninitialised avoids clearing ~7.7 KiB per MDCT call.
     let mut input_uninit = [std::mem::MaybeUninit::<Complex>::uninit(); MAX_FFT];
@@ -1409,7 +1439,7 @@ fn inverse_mdct_impl(x: &[f32], out: &mut [f32], use_simd: bool) {
         }
     }
     #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
-    if use_simd && crate::simd::power9_available() && m >= 4 {
+    if use_power9 && m >= 4 {
         if let Some(pre) = pre_table {
             unsafe {
                 start = mdct_pre_vsx(x, h, m, pre, input_ptr);
@@ -1417,7 +1447,7 @@ fn inverse_mdct_impl(x: &[f32], out: &mut [f32], use_simd: bool) {
         }
     }
     #[cfg(target_arch = "riscv64")]
-    if use_simd && crate::simd::rvv_available() && m >= 4 {
+    if use_rvv && m >= 4 {
         if let Some(pre) = pre_table {
             unsafe {
                 mdct_pre_rvv(x, h, m, pre, input_ptr);
@@ -1443,10 +1473,10 @@ fn inverse_mdct_impl(x: &[f32], out: &mut [f32], use_simd: bool) {
     let input = unsafe { std::slice::from_raw_parts(input_ptr as *const Complex, m) };
     let mut transformed_uninit = [std::mem::MaybeUninit::<Complex>::uninit(); MAX_FFT];
     let transformed_ptr = transformed_uninit.as_mut_ptr() as *mut Complex;
-    // SAFETY: `fft_iter` writes every one of the `m` output entries and
-    // `m <= MAX_FFT`.
-    let transformed = unsafe { std::slice::from_raw_parts_mut(transformed_ptr, m) };
-    fft_iter(input, m, transformed, trig, use_simd);
+    // `fft_iter` writes all `m` output entries before the safe slice is made.
+    fft_iter(input, m, transformed_ptr, trig, use_simd);
+    // SAFETY: `fft_iter` initialized the first `m` entries and `m <= MAX_FFT`.
+    let transformed = unsafe { std::slice::from_raw_parts(transformed_ptr, m) };
     #[cfg(target_arch = "aarch64")]
     if let Some(post) = post_table {
         if use_simd && m >= 4 {
@@ -1458,7 +1488,7 @@ fn inverse_mdct_impl(x: &[f32], out: &mut [f32], use_simd: bool) {
     }
     #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
     if let Some(post) = post_table {
-        if use_simd && crate::simd::power9_available() && m >= 4 {
+        if use_power9 && m >= 4 {
             unsafe {
                 mdct_post_vsx(transformed, out, h, m, post);
             }
@@ -1467,7 +1497,7 @@ fn inverse_mdct_impl(x: &[f32], out: &mut [f32], use_simd: bool) {
     }
     #[cfg(target_arch = "riscv64")]
     if let Some(post) = post_table {
-        if use_simd && crate::simd::rvv_available() && m >= 4 {
+        if use_rvv && m >= 4 {
             unsafe {
                 mdct_post_rvv(transformed, out, h, m, post);
             }

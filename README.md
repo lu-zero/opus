@@ -38,9 +38,9 @@ Realtime factor (higher is better), median of repeated runs:
 
 | Platform | av-opus | libopus 1.6.1-139 | Ratio |
 | --- | ---: | ---: | ---: |
-| aarch64 Ampere-1a (NEON) | 610.4x | 525.8x (NEON) | 1.16x |
-| POWER9 (VSX, nightly `--features power9`) | 295.1x | 264.1x (C) | 1.12x |
-| SpacemiT K1 (RVV) | 87.8x | 87.0x (C) | 1.01x |
+| aarch64 Ampere-1a (NEON) | 617.3x | 526.2x (NEON) | 1.17x |
+| POWER9 (VSX, nightly `--features power9`) | 294.4x | 264.1x (C) | 1.12x |
+| SpacemiT K1 (RVV) | 88.2x | 86.8x (C) | 1.02x |
 
 Reproduce with `examples/bench_packets` on the packet files in
 `tests/data/packets/`, for example:

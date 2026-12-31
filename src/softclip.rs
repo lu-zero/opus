@@ -5,12 +5,15 @@
 /// `samples` is interleaved with `channels` channels and `frames` samples per
 /// channel.  `memory` holds one `a` value per channel and is updated in place.
 pub fn soft_clip(samples: &mut [f32], channels: usize, frames: usize, memory: &mut [f32]) {
-    if frames < 1 || channels == 0 || memory.len() < channels || samples.len() < frames * channels {
+    let Some(count) = frames.checked_mul(channels) else {
+        return;
+    };
+    if frames < 1 || channels == 0 || memory.len() < channels || samples.len() < count {
         return;
     }
 
     // Clamp every sample to -2..2 first.
-    for v in samples.iter_mut().take(frames * channels) {
+    for v in samples.iter_mut().take(count) {
         if *v > 2.0 {
             *v = 2.0;
         } else if *v < -2.0 {

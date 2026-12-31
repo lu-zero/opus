@@ -168,7 +168,8 @@ impl FrameParams {
         }
 
         let (gain_index, gains) = if synthesize {
-            let (g, gains) = decode_gains(channel.gain_index, &coded_gains, conditional);
+            let (g, gains) =
+                decode_gains(channel.gain_index, &coded_gains[..subframes], conditional);
             channel.gain_index = g;
             (g, gains)
         } else {
@@ -291,8 +292,17 @@ fn read_excitation_indexed(
         extra[b] = e;
     }
 
+    let split_icdf = icdf::split_icdf();
     for b in 0..blocks {
-        split_block(rd, counts[b], 0, 0, 16, &mut out[b * 16..(b + 1) * 16]);
+        split_block(
+            rd,
+            split_icdf,
+            counts[b],
+            0,
+            0,
+            16,
+            &mut out[b * 16..(b + 1) * 16],
+        );
     }
     for b in 0..blocks {
         if extra[b] == 0 {
@@ -323,6 +333,7 @@ fn read_excitation_indexed(
 
 fn split_block(
     rd: &mut RangeDecoder,
+    icdf: &icdf::SplitIcdf,
     pulses: usize,
     depth: usize,
     offset: usize,
@@ -333,7 +344,6 @@ fn split_block(
     let mut stack = [std::mem::MaybeUninit::<(usize, usize, usize, usize)>::uninit(); 8];
     stack[0].write((pulses, depth, offset, len));
     let mut sp = 1usize;
-    let icdf = icdf::split_icdf();
     while sp > 0 {
         sp -= 1;
         let (p, dep, off, l) = unsafe { stack[sp].assume_init() };

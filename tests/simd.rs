@@ -87,6 +87,27 @@ fn stereo_recombine_matches_scalar_bit_for_bit() {
 }
 
 #[test]
+fn scale_f32_matches_scalar_bit_for_bit() {
+    let mut state = 0x7f4a7c15u32;
+    for len in [
+        0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 67, 176,
+    ] {
+        for _ in 0..8 {
+            let mut base: Vec<f32> = (0..len)
+                .map(|_| ((xorshift(&mut state) as f32) / 4294967296.0) * 2.0 - 1.0)
+                .collect();
+            let scale = ((xorshift(&mut state) as f32) / 4294967296.0) * 2.0 - 1.0;
+            let mut scalar = base.clone();
+            simd::scale_f32_scalar(&mut scalar, scale);
+            simd::scale_f32(&mut base, scale);
+            for i in 0..len {
+                assert_eq!(scalar[i].to_bits(), base[i].to_bits(), "len={len} i={i}");
+            }
+        }
+    }
+}
+
+#[test]
 fn rotate_pass_matches_scalar_bit_for_bit() {
     let mut state = 0x9e3779b9u32;
     for len in [

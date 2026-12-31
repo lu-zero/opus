@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.1.2] - 2026-12-31
+
+- Correctness hardening from independent reviews: removed uninitialized
+  FFT-output reference creation in inverse MDCT, fixed 10 ms SILK gain decoding
+  to process only the coded subframes, guarded public range-decoder boundary
+  cases (`decode_symbol(&[])`, `decode_icdf_u8` bounds,
+  `decode_triangular`/`decode_step` large totals, 32-bit raw bits), capped
+  extension-frame parsing at 48 frames, checked sample-count overflows in
+  public decode/soft-clip paths, validated multistream OpusHead family fields,
+  made `PacketInfo` accessors bounds-safe, guarded `pvq::cost_list` invalid
+  inputs, and documented all public SIMD safety contracts.
+- Reworked or removed vacuous tests: the SILK Laplace helper test and the
+  duplicated multistream projection formula test; projection arithmetic is now
+  tested through the production helper in `src/multistream.rs`.
+- Shared scalar optimizations: precomputed SILK LSF weights, SWAR fill-pair
+  transforms, hoisted split ICDF table, reusable CELT spectrum/fold buffers and
+  SILK synthesis/mix buffers, lazy duplicate-mono history synchronization,
+  transient extra-band cutoff, phase-stepped de-emphasis for non-48 kHz output,
+  per-frame FFT feature checks, cached CELT window reuse, and NEON/POWER9
+  `scale_f32` kernels.
+- Updated `docs/performance.svg` and the README performance table:
+  aarch64 617.3x (libopus NEON 526.2x), POWER9 294.4x (libopus 264.1x),
+  SpacemiT K1 88.2x (libopus 86.8x).
+
 ## [0.1.1] - 2026-12-31
 
 - Documentation cleanup: tightened README.md, CONTRIBUTING.md, AGENTS.md and

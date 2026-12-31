@@ -424,6 +424,8 @@ unsafe fn silk_upsample_fir_rvv(
 }
 
 /// aarch64 NEON implementation of SILK's fractional upsampler FIR stage.
+/// # Safety
+/// `h` must cover every filtered index, `base >= 8`, `fo > 0` and at most 97, and every used `frac_table` entry must be a valid coefficient index (`< 12`).
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
@@ -823,9 +825,65 @@ pub fn scale_f32_scalar(x: &mut [f32], scale: f32) {
     }
 }
 
-/// Multiply a slice of f32 by a scalar in place, using RVV where available.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn scale_f32_neon(x: &mut [f32], scale: f32) {
+    use std::arch::aarch64::*;
+    let vscale = vdupq_n_f32(scale);
+    let ptr = x.as_mut_ptr();
+    let n = x.len();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let v0 = vld1q_f32(ptr.add(i) as *const f32);
+        let v1 = vld1q_f32(ptr.add(i + 4) as *const f32);
+        let v2 = vld1q_f32(ptr.add(i + 8) as *const f32);
+        let v3 = vld1q_f32(ptr.add(i + 12) as *const f32);
+        vst1q_f32(ptr.add(i), vmulq_f32(v0, vscale));
+        vst1q_f32(ptr.add(i + 4), vmulq_f32(v1, vscale));
+        vst1q_f32(ptr.add(i + 8), vmulq_f32(v2, vscale));
+        vst1q_f32(ptr.add(i + 12), vmulq_f32(v3, vscale));
+        i += 16;
+    }
+    while i + 4 <= n {
+        let v = vld1q_f32(ptr.add(i) as *const f32);
+        vst1q_f32(ptr.add(i), vmulq_f32(v, vscale));
+        i += 4;
+    }
+    while i < n {
+        *ptr.add(i) *= scale;
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+#[target_feature(enable = "power9-vector")]
+unsafe fn scale_f32_power9(x: &mut [f32], scale: f32) {
+    use std::arch::powerpc64::*;
+    let vscale = vec_splats(scale);
+    let ptr = x.as_mut_ptr();
+    let n = x.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v = vec_xl(0, ptr.add(i) as *const f32);
+        vec_xst(vec_mul(v, vscale), 0, ptr.add(i));
+        i += 4;
+    }
+    while i < n {
+        *ptr.add(i) *= scale;
+        i += 1;
+    }
+}
+
+/// Multiply a slice of f32 by a scalar in place, using SIMD where available.
 #[inline]
 pub fn scale_f32(x: &mut [f32], scale: f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            scale_f32_neon(x, scale);
+        }
+        return;
+    }
     #[cfg(target_arch = "riscv64")]
     {
         if rvv_available() && !x.is_empty() {
@@ -835,6 +893,16 @@ pub fn scale_f32(x: &mut [f32], scale: f32) {
             return;
         }
     }
+    #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
+    {
+        if power9_available() {
+            unsafe {
+                scale_f32_power9(x, scale);
+            }
+            return;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     scale_f32_scalar(x, scale);
 }
 
@@ -1250,6 +1318,8 @@ pub fn postfilter_crossfade_add(
 }
 
 /// aarch64 NEON implementation of the CELT overlap-add/TDAC step.
+/// # Safety
+/// `count <= 60`, `tails.len() >= count`, and `hist.len() >= base + 120` when `count > 0`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 pub unsafe fn overlap_add_neon(
@@ -1294,6 +1364,8 @@ pub unsafe fn overlap_add_neon(
 }
 
 /// aarch64 NEON implementation of the constant-tap post-filter loop.
+/// # Safety
+/// `period >= 2`, `start >= period + 2`, `start <= end`, and `end <= x.len()`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 pub unsafe fn postfilter_comb_add_neon(
@@ -1401,6 +1473,8 @@ pub fn fir8_dot_i16(h: &[i16], c: &[i16; 8]) -> i64 {
 }
 
 /// aarch64 NEON implementation of the cross-fade post-filter loop.
+/// # Safety
+/// Both periods are at least 2, `start >= max(from_period, to_period) + 2`, `start <= end <= x.len()`, `local_base <= start`, and `end - local_base <= 120`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
@@ -1498,6 +1572,8 @@ pub unsafe fn postfilter_crossfade_add_neon(
 }
 
 /// aarch64 NEON implementation of [`pvq_scale`].
+/// # Safety
+/// `input` and `out` are valid slices; only `min(input.len(), out.len())` elements are read/written.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn pvq_scale_neon(input: &[i32], scale: f32, out: &mut [f32]) {
     pvq_scale_neon_inner(input, scale, out);
@@ -1526,6 +1602,8 @@ unsafe fn pvq_scale_neon_inner(input: &[i32], scale: f32, out: &mut [f32]) {
 }
 
 /// aarch64 NEON implementation of [`fir8_dot_i16`].
+/// # Safety
+/// `h` and `c` must point to at least 8 readable `i16` values.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub unsafe fn fir8_dot_i16_neon(h: *const i16, c: *const i16) -> i64 {
@@ -1598,6 +1676,8 @@ unsafe fn fir8_dot_neon(h: *const i32, c: *const i32) -> i64 {
 }
 
 /// aarch64 NEON implementation of [`pvq_rotate_pass`].
+/// # Safety
+/// `x` is a valid mutable slice; the implementation checks `stride` bounds internally.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 pub unsafe fn pvq_rotate_pass_neon(x: &mut [f32], stride: usize, a: f32, b: f32) {
@@ -1662,6 +1742,8 @@ pub unsafe fn pvq_rotate_pass_neon(x: &mut [f32], stride: usize, a: f32, b: f32)
 /// The exact 32x32->64 product shifted right by 16 is computed from 16-bit
 /// limbs using 32-bit vector multiplies, avoiding the need for a 64-bit
 /// vector element type in stdarch.
+/// # Safety
+/// `z` and `a` are valid slices and the implementation reads only the shorter length.
 #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
 #[target_feature(enable = "power9-vector")]
 pub unsafe fn silk_lpc_dot_vsx(z: &[i32], a: &[i32], seed: i32) -> i32 {
@@ -1707,6 +1789,8 @@ pub unsafe fn silk_lpc_dot_vsx(z: &[i32], a: &[i32], seed: i32) -> i32 {
 const VSX_REVERSE4_MASK: [u8; 16] = [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3];
 
 /// PowerPC VSX implementation of [`pvq_scale`].
+/// # Safety
+/// `input` and `out` are valid slices; only `min(input.len(), out.len())` elements are read/written.
 #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
 #[target_feature(enable = "power9-vector")]
 pub unsafe fn pvq_scale_vsx(input: &[i32], scale: f32, out: &mut [f32]) {
@@ -1733,6 +1817,8 @@ pub unsafe fn pvq_scale_vsx(input: &[i32], scale: f32, out: &mut [f32]) {
 ///
 /// The scalar reference uses `f32::mul_add`, so the vector multiply-add must
 /// be fused to remain bit-identical. This mirrors the NEON/RVV kernels.
+/// # Safety
+/// `x` is a valid mutable slice; the implementation checks `stride` bounds internally.
 #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
 #[target_feature(enable = "power9-vector")]
 pub unsafe fn pvq_rotate_pass_vsx(x: &mut [f32], stride: usize, a: f32, b: f32) {
@@ -1792,6 +1878,8 @@ pub unsafe fn pvq_rotate_pass_vsx(x: &mut [f32], stride: usize, a: f32, b: f32) 
 }
 
 /// PowerPC VSX implementation of [`overlap_add`].
+/// # Safety
+/// `count <= 60`, `tails.len() >= count`, and `hist.len() >= base + 120` when `count > 0`.
 #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
 #[target_feature(enable = "power9-vector")]
 pub unsafe fn overlap_add_vsx(
@@ -1834,6 +1922,8 @@ pub unsafe fn overlap_add_vsx(
 }
 
 /// PowerPC VSX implementation of the constant-tap post-filter loop.
+/// # Safety
+/// `period >= 2`, `start >= period + 2`, `start <= end`, and `end <= x.len()`.
 #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
 #[target_feature(enable = "power9-vector")]
 #[allow(clippy::too_many_arguments)]
@@ -1886,6 +1976,8 @@ pub unsafe fn postfilter_comb_add_vsx(
 }
 
 /// PowerPC VSX implementation of the cross-fade post-filter loop.
+/// # Safety
+/// Both periods are at least 2, `start >= max(from_period, to_period) + 2`, `start <= end <= x.len()`, `local_base <= start`, and `end - local_base <= 120`.
 #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
 #[target_feature(enable = "power9-vector")]
 #[allow(clippy::too_many_arguments)]
@@ -1981,6 +2073,8 @@ pub unsafe fn postfilter_crossfade_add_vsx(
 }
 
 /// PowerPC VSX implementation of [`fir8_dot_i16`].
+/// # Safety
+/// `h` and `c` must point to at least 8 readable `i16` values.
 #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
 #[target_feature(enable = "power9-vector")]
 #[inline(always)]
@@ -2071,6 +2165,8 @@ unsafe fn silk_upsample_fir_vsx_impl<const BOUNDED: bool>(
 }
 
 /// PowerPC VSX implementation of [`silk_upsample_fir`] for arbitrary coefficients.
+/// # Safety
+/// `h` must cover every filtered index, `base >= 8`, `fo > 0` and at most 97, and every used `frac_table` entry must be a valid coefficient index (`< 12`).
 #[cfg(all(target_arch = "powerpc64", feature = "power9"))]
 #[target_feature(enable = "power9-vector")]
 #[allow(clippy::too_many_arguments)]
@@ -3111,6 +3207,8 @@ extern "C" {
 }
 
 /// RISC-V RVV 1.0 implementation of [`pvq_scale`].
+/// # Safety
+/// `input` and `out` are valid slices; only `min(input.len(), out.len())` elements are read/written.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn pvq_scale_rvv(input: &[i32], scale: f32, out: &mut [f32]) {
     let n = input.len().min(out.len());
@@ -3118,18 +3216,24 @@ pub unsafe fn pvq_scale_rvv(input: &[i32], scale: f32, out: &mut [f32]) {
 }
 
 /// RISC-V RVV 1.0 implementation of [`fir8_dot`].
+/// # Safety
+/// `h` and `c` must point to at least 8 readable `i32` values and `out` must be writable.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn fir8_dot_rvv(h: *const i32, c: *const i32, out: *mut i64) {
     av_opus_rvv_fir8_dot(h, c, out);
 }
 
 /// RISC-V RVV 1.0 implementation of [`fir8_dot_i16`].
+/// # Safety
+/// `h` and `c` must point to at least 8 readable `i16` values and `out` must be writable.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn fir8_dot_i16_rvv(h: *const i16, c: *const i16, out: *mut i64) {
     av_opus_rvv_fir8_dot_i16(h, c, out);
 }
 
 /// RISC-V RVV 1.0 implementation of [`pvq_rotate_pass`].
+/// # Safety
+/// `x` is a valid mutable slice; the implementation checks `stride` bounds internally.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn pvq_rotate_pass_rvv(x: &mut [f32], stride: usize, a: f32, b: f32) {
     let r = x.len();

@@ -249,6 +249,34 @@ pub struct MultistreamDecoder {
     last_duration: usize,
 }
 
+#[inline]
+fn project_frame_float(matrix: &[i16], channels: usize, decoded: &[f32], out: &mut [f32]) {
+    let k_total = decoded.len();
+    for r in 0..channels {
+        let mut acc = 0f32;
+        for k in 0..k_total {
+            let d = matrix[k * channels + r] as f32 / 32768.0;
+            acc += d * decoded[k];
+        }
+        out[r] = acc;
+    }
+}
+
+#[inline]
+fn project_frame_i16(matrix: &[i16], channels: usize, decoded: &[i16], out: &mut [i16]) {
+    let k_total = decoded.len();
+    for r in 0..channels {
+        let mut sum: i32 = 0;
+        for k in 0..k_total {
+            let d = matrix[k * channels + r] as i32;
+            let s = decoded[k] as i32;
+            let term = (d * s + 16384) >> 15;
+            sum = sum.wrapping_add(term);
+        }
+        out[r] = sum as i16;
+    }
+}
+
 impl MultistreamDecoder {
     /// Build a decoder from a parsed `OpusHead`.
     ///
@@ -256,6 +284,28 @@ impl MultistreamDecoder {
     pub fn from_head(head: &OpusHead, sample_rate: u32) -> Result<Self, Error> {
         if head.unknown_family {
             return Err(Error::Unimplemented);
+        }
+        if head.version >= 16 || head.channels == 0 {
+            return Err(Error::InvalidPacket);
+        }
+        match head.mapping_family {
+            0 => {
+                if !(1..=2).contains(&head.channels) {
+                    return Err(Error::InvalidPacket);
+                }
+            }
+            1 => {
+                if !(1..=8).contains(&head.channels) {
+                    return Err(Error::InvalidPacket);
+                }
+            }
+            2 | 3 => {
+                if !is_ambisonic_channels(head.channels) {
+                    return Err(Error::InvalidPacket);
+                }
+            }
+            255 => {}
+            _ => return Err(Error::InvalidPacket),
         }
         let matrix = if head.mapping_family == 3 {
             Some(head.demixing_matrix.as_slice())
@@ -334,13 +384,33 @@ impl MultistreamDecoder {
         if channels == 0 || channels > 255 || streams == 0 || coupled_streams > streams {
             return Err(Error::BadArg);
         }
-        let k = streams + coupled_streams;
+        match family {
+            0 => {
+                if !(1..=2).contains(&channels) {
+                    return Err(Error::BadArg);
+                }
+            }
+            1 => {
+                if !(1..=8).contains(&channels) {
+                    return Err(Error::BadArg);
+                }
+            }
+            2 | 3 => {
+                if !is_ambisonic_channels(channels) {
+                    return Err(Error::BadArg);
+                }
+            }
+            255 => {}
+            _ => return Err(Error::BadArg),
+        }
+        let k = streams.checked_add(coupled_streams).ok_or(Error::BadArg)?;
         if k > 255 {
             return Err(Error::BadArg);
         }
         if family == 3 {
             let m = matrix.ok_or(Error::BadArg)?;
-            if m.len() != k * channels {
+            let expected = k.checked_mul(channels).ok_or(Error::BadArg)?;
+            if m.len() != expected {
                 return Err(Error::BadArg);
             }
         } else {
@@ -519,17 +589,18 @@ impl MultistreamDecoder {
                     src_ch[k] = 0;
                 }
             }
+            let mut decoded = vec![0f32; k_total];
             for t in 0..frames {
-                for r in 0..c_out {
-                    let mut acc = 0f32;
-                    for k in 0..k_total {
-                        let d = self.matrix[k * c_out + r] as f32 / 32768.0;
-                        let s = stream_bufs[src_stream[k]]
-                            [t * (if src_stream[k] < self.coupled { 2 } else { 1 }) + src_ch[k]];
-                        acc += d * s;
-                    }
-                    out[t * c_out + r] = acc;
+                for k in 0..k_total {
+                    decoded[k] = stream_bufs[src_stream[k]]
+                        [t * (if src_stream[k] < self.coupled { 2 } else { 1 }) + src_ch[k]];
                 }
+                project_frame_float(
+                    &self.matrix,
+                    c_out,
+                    &decoded,
+                    &mut out[t * c_out..(t + 1) * c_out],
+                );
             }
         } else {
             let c_out = self.channels;
@@ -620,19 +691,18 @@ impl MultistreamDecoder {
                     src_ch[k] = 0;
                 }
             }
+            let mut decoded = vec![0i16; k_total];
             for t in 0..frames {
-                for r in 0..c_out {
-                    let mut sum: i32 = 0;
-                    for k in 0..k_total {
-                        let d = self.matrix[k * c_out + r] as i32;
-                        let s = stream_bufs[src_stream[k]]
-                            [t * (if src_stream[k] < self.coupled { 2 } else { 1 }) + src_ch[k]]
-                            as i32;
-                        let term = (d * s + 16384) >> 15;
-                        sum = sum.wrapping_add(term);
-                    }
-                    out[t * c_out + r] = sum as i16;
+                for k in 0..k_total {
+                    decoded[k] = stream_bufs[src_stream[k]]
+                        [t * (if src_stream[k] < self.coupled { 2 } else { 1 }) + src_ch[k]];
                 }
+                project_frame_i16(
+                    &self.matrix,
+                    c_out,
+                    &decoded,
+                    &mut out[t * c_out..(t + 1) * c_out],
+                );
             }
         } else {
             let c_out = self.channels;
@@ -692,5 +762,117 @@ impl ProjectionDecoder {
     /// Reset the decoder.
     pub fn reset(&mut self) {
         self.inner.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        assert_eq!(text.len() % 2, 0);
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn projection_helper_matches_reference_corpus() {
+        struct MatrixLine {
+            order: usize,
+            channels: usize,
+            streams: usize,
+            coupled: usize,
+            bytes: Vec<u8>,
+        }
+        let matrix_text = std::fs::read_to_string("tests/data/projection_matrices.txt").unwrap();
+        let mut matrices: Vec<MatrixLine> = Vec::new();
+        for line in matrix_text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let p: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(p[0], "order");
+            assert_eq!(p[2], "channels");
+            assert_eq!(p[4], "streams");
+            assert_eq!(p[6], "coupled");
+            assert_eq!(p[8], "matrix");
+            matrices.push(MatrixLine {
+                order: p[1].parse().unwrap(),
+                channels: p[3].parse().unwrap(),
+                streams: p[5].parse().unwrap(),
+                coupled: p[7].parse().unwrap(),
+                bytes: hex_bytes(p[9]),
+            });
+        }
+        assert_eq!(matrices.len(), 10);
+
+        let ref_text = std::fs::read_to_string("tests/data/projection_reference.txt").unwrap();
+        let mut checked = 0usize;
+        for line in ref_text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let p: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(p[0], "order");
+            assert_eq!(p[2], "channels");
+            assert_eq!(p[4], "matrix");
+            assert_eq!(p[6], "out");
+            let order: usize = p[1].parse().unwrap();
+            let channels: usize = p[3].parse().unwrap();
+            let ref_out: Vec<f32> = p[7..]
+                .iter()
+                .map(|h| f32::from_bits(u32::from_str_radix(h, 16).unwrap()))
+                .collect();
+            let mline = matrices
+                .iter()
+                .find(|m| m.order == order && m.channels == channels)
+                .unwrap_or_else(|| panic!("no matrix for order {order} channels {channels}"));
+            let k = mline.streams + mline.coupled;
+            assert_eq!(k, channels, "expected K == C for this corpus");
+            let matrix: Vec<i16> = mline
+                .bytes
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect();
+
+            let mut state: u32 = 0x12345678;
+            let mut interleaved = Vec::with_capacity(channels * 16);
+            for _ in 0..channels * 16 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let v = (state as f32 / 4294967296.0) * 2.0 - 1.0;
+                interleaved.push(v);
+            }
+            let mut decoded = vec![vec![0.0f32; 16]; k];
+            for t in 0..16 {
+                for c in 0..k {
+                    decoded[c][t] = interleaved[t * channels + c];
+                }
+            }
+            let mut got = vec![0.0f32; 16 * channels];
+            let mut frame = vec![0.0f32; k];
+            for t in 0..16 {
+                for kk in 0..k {
+                    frame[kk] = decoded[kk][t];
+                }
+                project_frame_float(
+                    &matrix,
+                    channels,
+                    &frame,
+                    &mut got[t * channels..(t + 1) * channels],
+                );
+            }
+            for (a, b) in got.iter().zip(ref_out.iter()) {
+                assert!(
+                    (a - b).abs() <= 1e-6,
+                    "order {order} channels {channels}: got {a}, want {b}"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 10);
     }
 }

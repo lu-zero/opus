@@ -792,12 +792,7 @@ impl CeltDecoder {
                 let amp = crate::simd::fast_exp2(
                     (self.energy[c][i] + tables::ENERGY_MEAN[i] as f32 / 16.0).min(32.0),
                 );
-                #[cfg(target_arch = "riscv64")]
                 crate::simd::scale_f32(&mut spectrum[c][at..at + n], amp);
-                #[cfg(not(target_arch = "riscv64"))]
-                for x in &mut spectrum[c][at..at + n] {
-                    *x *= amp;
-                }
             }
         }
         for k in 0..extra_bands.min(14) {
@@ -807,12 +802,7 @@ impl CeltDecoder {
                 let amp = crate::simd::fast_exp2(
                     (self.energy_extra[c][k] + tables::ENERGY_MEAN[k] as f32 / 16.0).min(32.0),
                 );
-                #[cfg(target_arch = "riscv64")]
                 crate::simd::scale_f32(&mut spectrum[c][at..at + n], amp);
-                #[cfg(not(target_arch = "riscv64"))]
-                for x in &mut spectrum[c][at..at + n] {
-                    *x *= amp;
-                }
             }
         }
     }

@@ -95,6 +95,7 @@ impl Resampler {
     /// Resample one SILK frame into the internal reusable output buffer.
     ///
     /// The returned slice is valid until the next call on this resampler.
+    /// Unsupported downsampling rate pairs return an empty slice.
     pub fn process_ref(&mut self, input: &[i32], fs: u32, fo: u32) -> &[i32] {
         self.ensure_rate(fs, fo);
         let delayed_buf = if self.delay == 0 {
@@ -228,7 +229,10 @@ impl Resampler {
             return;
         }
 
-        let shape = downsampler_shape(fs, fo).unwrap();
+        let Some(shape) = downsampler_shape(fs, fo) else {
+            self.out_buf.clear();
+            return;
+        };
         let recursive = shape.recursive();
         let e = shape.width();
         let q = shape.rows();
@@ -433,5 +437,18 @@ fn downsampler_shape(fs: u32, fo: u32) -> Option<Downsampler> {
         (12, 8) => Some(Downsampler::D12_8),
         (16, 8) => Some(Downsampler::D16_8),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Resampler;
+
+    #[test]
+    fn unsupported_downsample_returns_empty() {
+        let mut resampler = Resampler::new();
+        let input = [1i32, 2, 3, 4, 5, 6, 7, 8];
+        assert!(resampler.process_ref(&input, 16, 11).is_empty());
+        assert!(!resampler.process_ref(&input, 16, 8).is_empty());
     }
 }

@@ -377,9 +377,12 @@ impl OpusDecoder {
     /// unchanged). Returns the number of samples per channel written.
     pub fn decode(&mut self, packet: &[u8], out: &mut [i16], fec: bool) -> Result<usize, Error> {
         let capacity = out.len() / self.channels;
-        let mut tmp = vec![0f32; capacity * self.channels];
+        let capacity_samples = capacity
+            .checked_mul(self.channels)
+            .ok_or(Error::BufferTooSmall)?;
+        let mut tmp = vec![0f32; capacity_samples];
         if packet.is_empty() {
-            let n = self.decode_loss_float(&mut tmp[..capacity * self.channels], capacity)?;
+            let n = self.decode_loss_float(&mut tmp[..capacity_samples], capacity)?;
             for (o, f) in out.iter_mut().zip(tmp.iter().take(n * self.channels)) {
                 *o = float_to_i16(*f);
             }
@@ -408,23 +411,29 @@ impl OpusDecoder {
         if samples == 0 || samples % u != 0 {
             return Err(Error::BadArg);
         }
-        if out.len() < samples * self.channels {
+        let count = samples
+            .checked_mul(self.channels)
+            .ok_or(Error::BufferTooSmall)?;
+        if out.len() < count {
             return Err(Error::BufferTooSmall);
         }
-        for v in out[..samples * self.channels].iter_mut() {
+        for v in out[..count].iter_mut() {
             *v = 0.0;
         }
-        self.conceal_loss(samples, &mut out[..samples * self.channels])?;
+        self.conceal_loss(samples, &mut out[..count])?;
         self.last_duration = samples;
         Ok(samples)
     }
 
     /// Conceal `samples` samples per channel and write 16-bit output.
     pub fn decode_loss(&mut self, out: &mut [i16], samples: usize) -> Result<usize, Error> {
-        if out.len() < samples * self.channels {
+        let count = samples
+            .checked_mul(self.channels)
+            .ok_or(Error::BufferTooSmall)?;
+        if out.len() < count {
             return Err(Error::BufferTooSmall);
         }
-        let mut tmp = vec![0f32; samples * self.channels];
+        let mut tmp = vec![0f32; count];
         let n = self.decode_loss_float(&mut tmp, samples)?;
         for (o, f) in out.iter_mut().zip(tmp.iter().take(n * self.channels)) {
             *o = float_to_i16(*f);
@@ -463,7 +472,10 @@ impl OpusDecoder {
         fec: bool,
     ) -> Result<usize, Error> {
         let capacity = out.len() / self.channels;
-        let mut tmp = vec![0f32; capacity * self.channels];
+        let capacity_samples = capacity
+            .checked_mul(self.channels)
+            .ok_or(Error::BufferTooSmall)?;
+        let mut tmp = vec![0f32; capacity_samples];
         if fec {
             let n = self.decode_fec_native_parsed(packet, Some(info), &mut tmp, capacity)?;
             for (o, f) in out.iter_mut().zip(tmp.iter().take(n * self.channels)) {

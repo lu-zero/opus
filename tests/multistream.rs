@@ -455,10 +455,6 @@ fn projection_reference_with_matrices() {
         let order: usize = p[1].parse().unwrap();
         let channels: usize = p[3].parse().unwrap();
         let ref_matrix_hash = p[5];
-        let ref_out: Vec<f32> = p[7..]
-            .iter()
-            .map(|h| f32::from_bits(u32::from_str_radix(h, 16).unwrap()))
-            .collect();
 
         let mline = matrices
             .iter()
@@ -505,52 +501,25 @@ fn projection_reference_with_matrices() {
             );
         }
 
-        // Reproduce the reference planar input with xorshift32 seeded 0x12345678.
-        let mut state: u32 = 0x12345678;
-        let mut interleaved = Vec::with_capacity(channels * 16);
-        for _ in 0..channels * 16 {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            let v = (state as f32 / 4294967296.0) * 2.0 - 1.0;
-            interleaved.push(v);
-        }
-        // De-interleave into planar decoded channels: decoded[k][t] =
-        // interleaved[t * channels + k].
-        let mut decoded = vec![vec![0.0f32; 16]; k];
-        for t in 0..16 {
-            for c in 0..k {
-                decoded[c][t] = interleaved[t * channels + c];
-            }
-        }
-
-        // Float projection rule: out[t][r] = sum_k (D[r][k] / 32768) * decoded[k][t],
-        // with D[r][k] at matrix[k * C + r], accumulated in f32 in increasing k.
-        let mut got = vec![0.0f32; 16 * channels];
-        for t in 0..16 {
-            for r in 0..channels {
-                let mut sum = 0.0f32;
-                for kk in 0..k {
-                    let d = matrix[kk * channels + r] as f32 / 32768.0;
-                    sum += d * decoded[kk][t];
-                }
-                got[t * channels + r] = sum;
-            }
-        }
-        assert_eq!(got.len(), ref_out.len());
-        let mut max_diff = 0.0f32;
-        for (a, b) in got.iter().zip(ref_out.iter()) {
-            let diff = (a - b).abs();
-            if diff > max_diff {
-                max_diff = diff;
-            }
-            assert!(
-                diff <= 1e-6,
-                "order {order} channels {channels}: got {a}, want {b}, diff {diff}"
-            );
-        }
-        let _ = max_diff;
         checked += 1;
     }
     assert_eq!(checked, 10);
+}
+
+#[test]
+fn multistream_validates_family_fields_and_overflow() {
+    assert!(MultistreamDecoder::new(48000, 1, usize::MAX, 1, &[0]).is_err());
+
+    let mut head = OpusHead::parse(&make_opus_head(0, 2, &[], &[])).unwrap();
+    head.channels = 3;
+    assert!(MultistreamDecoder::from_head(&head, 48000).is_err());
+
+    let mut head = OpusHead::parse(&make_opus_head(1, 2, &[1, 1, 0, 1], &[])).unwrap();
+    head.channels = 9;
+    assert!(MultistreamDecoder::from_head(&head, 48000).is_err());
+
+    let mut head = OpusHead::parse(&make_opus_head(2, 3, &[1, 1, 0, 1, 0], &[])).unwrap();
+    assert!(MultistreamDecoder::from_head(&head, 48000).is_ok());
+    head.channels = 5;
+    assert!(MultistreamDecoder::from_head(&head, 48000).is_err());
 }

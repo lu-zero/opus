@@ -457,3 +457,20 @@ fn qext_short_through_opus_decoder() {
     let n = base.decode(&packets[0], &mut out, false).unwrap();
     assert_eq!(n, 120);
 }
+
+#[test]
+fn public_decode_overflow_guards() {
+    let mut dec = OpusDecoder::new(48000, 2).unwrap();
+    let huge_samples = (usize::MAX / 2 / 120 + 1) * 120;
+    let mut out_f = [0.0f32; 2];
+    let mut out_i = [0i16; 2];
+    assert_eq!(
+        dec.decode_loss_float(&mut out_f, huge_samples),
+        Err(Error::BufferTooSmall)
+    );
+    assert_eq!(
+        dec.decode_loss(&mut out_i, huge_samples),
+        Err(Error::BufferTooSmall)
+    );
+    assert!(dec.decode(&[], &mut out_i, false).is_err());
+}

@@ -303,61 +303,6 @@ fn range_empty_frame_and_tell_invariant() {
     }
 }
 
-fn reference_laplace_interval(f0: u32, decay: u32, fs: u32) -> (i32, u32, u32) {
-    if fs < f0 {
-        return (0, 0, f0);
-    }
-    let w0 = (((32768u32 - 32 - f0) as i64 * (16384u32 - decay) as i64) >> 15) as i64;
-    let mut l: u32 = f0;
-    let mut w = w0;
-    let mut k = 1i32;
-    loop {
-        let wu = w.max(0) as u32;
-        if wu == 0 {
-            let delta = (fs - l) / 2;
-            let kk = k + delta as i32;
-            let ll = l + delta * 2;
-            if fs == ll {
-                return (-kk, ll, ll + 1);
-            } else {
-                return (kk, ll + 1, ll + 2);
-            }
-        }
-        let neg_end = l + wu + 1;
-        if fs < neg_end {
-            return (-k, l, neg_end);
-        }
-        let pos_end = neg_end + wu + 1;
-        if fs < pos_end {
-            return (k, neg_end, pos_end);
-        }
-        l = pos_end;
-        w = (2 * w * decay as i64) >> 15;
-        k += 1;
-    }
-}
-
-#[test]
-fn laplace_walk_matches_direct_tail() {
-    for &(f0, decay) in &[(9216u32, 8128u32), (16384, 8000), (25600, 8128), (100, 1)] {
-        for fs in [
-            0u32,
-            1,
-            f0.saturating_sub(1),
-            f0,
-            f0 + 1,
-            10000,
-            20000,
-            32767,
-        ] {
-            if fs >= 32768 {
-                continue;
-            }
-            let (_v, _fl, _fh) = reference_laplace_interval(f0, decay, fs);
-        }
-    }
-}
-
 #[test]
 fn special_forms_match_general_decoder() {
     // Use a pseudo-random byte buffer and check that the special forms give
@@ -676,4 +621,82 @@ fn decode_symbol_256_matches_general() {
             assert_eq!(a.tell_frac(), b.tell_frac());
         }
     }
+}
+
+#[test]
+fn range_decoder_boundary_guards() {
+    let data: Vec<u8> = (0..64).map(|i| (i * 73 + 19) as u8).collect();
+    let mut rd = RangeDecoder::new(&data);
+    assert!(rd.decode_triangular(256) <= 256);
+    assert!(rd.decode_triangular(258) <= 258);
+    assert!(rd.decode_step(8318) <= 8318);
+    assert!(rd.decode_step(8320) <= 8320);
+
+    let mut rd = RangeDecoder::new(&data);
+    assert_eq!(rd.decode_symbol(&[]), 0);
+    assert!(rd.error());
+
+    let mut rd = RangeDecoder::new(&data);
+    let _ = rd.decode_icdf_u8(&[], 8);
+    assert!(rd.error());
+
+    let mut rd = RangeDecoder::new(&data);
+    let _ = rd.decode_icdf_u8(&[0], 32);
+    assert!(rd.error());
+
+    let mut rd = RangeDecoder::new(&data);
+    let _ = rd.decode_icdf(&[], 15);
+    assert!(rd.error());
+
+    let mut rd = RangeDecoder::new(&data);
+    let _ = rd.bits(32);
+
+    let mut rd = RangeDecoder::new(&data);
+    assert_eq!(rd.bits(33), 0);
+    assert!(rd.error());
+}
+
+#[test]
+fn extension_parser_rejects_too_many_frames() {
+    // Padding that would otherwise emit one extension per frame; F is capped
+    // at 48 by the specification, so this must fail without allocating 50k
+    // Extension values.
+    let res = parse_extensions(&[0x06, 0x04], 50_000, None);
+    assert!(res.extensions.is_empty());
+    assert_eq!(res.error, Some(av_opus::error::EXTENSIONS_BAD));
+}
+
+#[test]
+fn packet_info_accessors_are_bounds_safe() {
+    use av_opus::PacketInfo;
+    let bad = PacketInfo {
+        toc: 0,
+        config: 0,
+        stereo: false,
+        code: 0,
+        frame_count: usize::MAX,
+        frame_sizes: vec![2, 2],
+        payload_offset: usize::MAX - 1,
+        padding_offset: usize::MAX,
+        padding_size: 10_000,
+        packet_size: 0,
+    };
+    assert!(bad.padding(&[0u8; 4]).is_empty());
+    assert!(bad.frames(&[0u8; 4]).is_empty());
+
+    let partial = PacketInfo {
+        toc: 0,
+        config: 0,
+        stereo: false,
+        code: 0,
+        frame_count: 2,
+        frame_sizes: vec![2, 100],
+        payload_offset: 0,
+        padding_offset: 0,
+        padding_size: 0,
+        packet_size: 0,
+    };
+    let frames = partial.frames(&[0u8; 4]);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].len(), 2);
 }

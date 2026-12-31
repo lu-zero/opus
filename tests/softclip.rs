@@ -120,3 +120,11 @@ fn float_to_i16_rounding() {
     assert_eq!(float_to_i16(-0.5 / 32768.0), 0);
     assert_eq!(float_to_i16(-1.5 / 32768.0), -2);
 }
+
+#[test]
+fn softclip_overflow_is_ignored() {
+    let mut samples = [0.0f32; 4];
+    let mut memory = [0.0f32; 2];
+    soft_clip(&mut samples, 2, usize::MAX, &mut memory);
+    assert_eq!(samples, [0.0; 4]);
+}

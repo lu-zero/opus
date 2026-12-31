@@ -72,25 +72,11 @@ pub fn lsf_vector(wide: bool, index: usize, residuals: &[i32]) -> [i32; MAX_LSF]
         residual[k] = o;
     }
 
-    let mut weights = [0i32; MAX_LSF];
-    for k in 0..d {
-        let ck = codebook(wide, index, k);
-        let cm1 = if k == 0 {
-            0
-        } else {
-            codebook(wide, index, k - 1)
-        };
-        let cp1 = if k == d - 1 {
-            256
-        } else {
-            codebook(wide, index, k + 1)
-        };
-        let z = ((1024 / (ck - cm1)) + (1024 / (cp1 - ck))) << 16;
-        let b = bits(z as u32);
-        let f = if b >= 8 { (z >> (b - 8)) & 127 } else { 0 };
-        let y: i32 = (if b & 1 != 0 { 32768 } else { 46214 }) >> ((32 - b) >> 1);
-        weights[k] = y.wrapping_add(((213i64 * f as i64 * y as i64) >> 16) as i32);
-    }
+    let weights = if wide {
+        &LSF_WIDE_WEIGHTS[index]
+    } else {
+        &LSF_NARROW_WEIGHTS[index]
+    };
 
     let mut l = [0i32; MAX_LSF];
     for k in 0..d {
@@ -100,6 +86,49 @@ pub fn lsf_vector(wide: bool, index: usize, residuals: &[i32]) -> [i32; MAX_LSF]
     stabilise(&mut l, wide);
     l
 }
+
+const fn lsf_weight(cb: &[i32], d: usize, k: usize) -> i32 {
+    let ck = cb[k];
+    let cm1 = if k == 0 { 0 } else { cb[k - 1] };
+    let cp1 = if k == d - 1 { 256 } else { cb[k + 1] };
+    let z = ((1024 / (ck - cm1)) + (1024 / (cp1 - ck))) << 16;
+    let zu = z as u32;
+    let b = if zu == 0 { 0 } else { 32 - zu.leading_zeros() };
+    let f = if b >= 8 { (z >> (b - 8)) & 127 } else { 0 };
+    let y: i32 = (if b & 1 != 0 { 32768 } else { 46214 }) >> ((32 - b) >> 1);
+    y.wrapping_add(((213i64 * f as i64 * y as i64) >> 16) as i32)
+}
+
+const fn make_lsf_weights_narrow() -> [[i32; MAX_LSF]; 32] {
+    let mut out = [[0i32; MAX_LSF]; 32];
+    let mut index = 0usize;
+    while index < 32 {
+        let mut k = 0usize;
+        while k < 10 {
+            out[index][k] = lsf_weight(&LSFNARROW_VECTORS[index], 10, k);
+            k += 1;
+        }
+        index += 1;
+    }
+    out
+}
+
+const fn make_lsf_weights_wide() -> [[i32; MAX_LSF]; 32] {
+    let mut out = [[0i32; MAX_LSF]; 32];
+    let mut index = 0usize;
+    while index < 32 {
+        let mut k = 0usize;
+        while k < 16 {
+            out[index][k] = lsf_weight(&LSFWIDE_VECTORS[index], 16, k);
+            k += 1;
+        }
+        index += 1;
+    }
+    out
+}
+
+const LSF_NARROW_WEIGHTS: [[i32; MAX_LSF]; 32] = make_lsf_weights_narrow();
+const LSF_WIDE_WEIGHTS: [[i32; MAX_LSF]; 32] = make_lsf_weights_wide();
 
 #[inline]
 fn codebook(wide: bool, index: usize, k: usize) -> i32 {
@@ -359,5 +388,15 @@ mod tests {
         let a = lsf_to_filter(&l, true);
         assert!(a.iter().all(|&x| x >= -32768 && x <= 32767));
         assert!(gain_ok(&a, true) != 0);
+    }
+
+    #[test]
+    fn decode_gains_respects_two_subframes() {
+        let coded = [0i32, 0, 0, 0];
+        let (saved, gains) = decode_gains(10, &coded[..2], true);
+        assert_eq!(saved, 2);
+        assert_eq!(gains[2..], [65536, 65536]);
+        let (saved4, _) = decode_gains(10, &coded, true);
+        assert_eq!(saved4, 0);
     }
 }

@@ -1108,9 +1108,7 @@ fn normalize_to_gain(x: &mut [f32], gain: f32) {
     } else {
         0.0
     };
-    for v in x {
-        *v *= scale;
-    }
+    crate::simd::scale_f32(x, scale);
 }
 
 fn spread_existing(x: &mut [f32], blocks: usize, spread: usize, k: usize) {
@@ -1123,23 +1121,20 @@ fn spread_existing(x: &mut [f32], blocks: usize, spread: usize, k: usize) {
 }
 
 fn merge_fill_pairs(fill: u32) -> u32 {
-    let mut out = 0u32;
-    for m in 0..16 {
-        let a = (fill >> (2 * m)) & 1;
-        let b = (fill >> (2 * m + 1)) & 1;
-        out |= (a | b) << m;
-    }
-    out
+    let mut x = (fill | (fill >> 1)) & 0x5555_5555;
+    x = (x | (x >> 1)) & 0x3333_3333;
+    x = (x | (x >> 2)) & 0x0f0f_0f0f;
+    x = (x | (x >> 4)) & 0x00ff_00ff;
+    (x | (x >> 8)) & 0x0000_ffff
 }
 
 fn spread_fill_pairs(fill: u32) -> u32 {
-    let mut out = 0u32;
-    for m in 0..16 {
-        let bit = (fill >> m) & 1;
-        out |= bit << (2 * m);
-        out |= bit << (2 * m + 1);
-    }
-    out
+    let mut x = fill & 0xffff;
+    x = (x | (x << 8)) & 0x00ff_00ff;
+    x = (x | (x << 4)) & 0x0f0f_0f0f;
+    x = (x | (x << 2)) & 0x3333_3333;
+    x = (x | (x << 1)) & 0x5555_5555;
+    (x | (x << 1)) & 0xffff_ffff
 }
 
 fn haar(x: &mut [f32], size: usize, stride: usize) {
